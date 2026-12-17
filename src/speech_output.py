@@ -27,7 +27,7 @@ class SpeechOutput:
 
     def __init__(
         self,
-        rate: int = 175,
+        rate: int = 200,
         volume: float = 1.0,
         repeat_cooldown_s: float = 4.0,
     ) -> None:
@@ -64,7 +64,7 @@ class SpeechOutput:
         if self._worker is not None and self._worker.is_alive():
             return self.available
 
-        if pyttsx3 is None:
+        if sys.platform != "win32" and pyttsx3 is None:
             self.available = False
             self.error_message = (
                 f"pyttsx3 is not installed ({_PYTTSX3_IMPORT_ERROR}). Text responses will still display on screen."
@@ -78,11 +78,38 @@ class SpeechOutput:
         self._ready_event.wait(timeout=4.0)
         return self.available
 
-    def _init_engine(self):
+    def _init_speaker(self):
+        """Initialize the TTS backend on the worker thread and return `(speak_fn, close_fn)`.
+
+        On Windows, pyttsx3's SAPI5 event loop frequently stops speaking after the first
+        `runAndWait()` call without raising an exception. Using SAPI.SpVoice via COM
+        directly avoids that single-shot hang while preserving pyttsx3 on other OSes.
+        """
+        if sys.platform == "win32":
+            try:
+                import win32com.client
+
+                voice = win32com.client.Dispatch("SAPI.SpVoice")
+                # SAPI5 Rate range is -10..10 (0 ~= 175-180 WPM).
+                sapi_rate = max(-10, min(10, int(round((self.rate - 175) / 20.0))))
+                voice.Rate = sapi_rate
+                voice.Volume = max(0, min(100, int(round(self.volume * 100.0))))
+                return (lambda txt: voice.Speak(txt)), (lambda: None)
+            except Exception:
+                if pyttsx3 is None:
+                    raise
+
+        if pyttsx3 is None:
+            raise RuntimeError(f"pyttsx3 is not installed ({_PYTTSX3_IMPORT_ERROR}).")
         engine = pyttsx3.init()
         engine.setProperty("rate", self.rate)
         engine.setProperty("volume", self.volume)
-        return engine
+
+        def _pyttsx3_speak(txt: str) -> None:
+            engine.say(txt)
+            engine.runAndWait()
+
+        return _pyttsx3_speak, engine.stop
 
     def _run_worker(self) -> None:
         pythoncom_mod = None
@@ -97,9 +124,10 @@ class SpeechOutput:
             except Exception:
                 pass
 
-        engine = None
+        speak_fn = None
+        close_fn = lambda: None  # noqa: E731
         try:
-            engine = self._init_engine()
+            speak_fn, close_fn = self._init_speaker()
             self.available = True
             self.error_message = ""
         except Exception as exc:
@@ -108,7 +136,7 @@ class SpeechOutput:
         finally:
             self._ready_event.set()
 
-        if not self.available or engine is None:
+        if not self.available or speak_fn is None:
             if com_initialized and pythoncom_mod is not None:
                 try:
                     pythoncom_mod.CoUninitialize()
@@ -129,19 +157,16 @@ class SpeechOutput:
                 with self._state_lock:
                     self._speaking = True
                 try:
-                    engine.say(text)
-                    engine.runAndWait()
+                    speak_fn(text)
                 except Exception as exc:
                     self.error_message = f"Speech synthesis error: {exc}"
-                    # Attempt one clean re-init in case the SAPI5 loop became wedged.
                     try:
-                        engine.stop()
+                        close_fn()
                     except Exception:
                         pass
                     try:
-                        engine = self._init_engine()
-                        engine.say(text)
-                        engine.runAndWait()
+                        speak_fn, close_fn = self._init_speaker()
+                        speak_fn(text)
                         self.error_message = ""
                     except Exception as retry_exc:
                         self.error_message = f"Speech synthesis error: {retry_exc}"
@@ -151,7 +176,7 @@ class SpeechOutput:
                         self._last_finished_time = time.monotonic()
         finally:
             try:
-                engine.stop()
+                close_fn()
             except Exception:
                 pass
             if com_initialized and pythoncom_mod is not None:
