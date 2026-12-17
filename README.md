@@ -14,11 +14,17 @@ Object-Detection-AI/
 ├── README.md                # Documentation
 ├── .gitignore
 ├── tests/                   # Automated pytest unit test suite
+├── training/                # Public dataset prep, webcam capture & portable YOLO trainer
+│   ├── boost_pen_pencil.py  # Close-up & rotated horizontal pen/pencil crop generator
+│   ├── collect_webcam.py    # Interactive webcam collector & mouse box labeler
+│   ├── prepare_datasets.py  # Verified LVIS v1.0 + Open Images V7 + webcam dataset builder
+│   └── train_custom.py      # Hardware-portable CUDA / ROCm / MPS / CPU fine-tuning script
 └── src/
     ├── __init__.py
     ├── camera.py            # OpenCV webcam stream (Windows MSMF/DirectShow fallback + cleanup)
-    ├── color_detector.py    # Fast HSV color classification with background-ring subtraction
-    ├── detector.py          # Single-load YOLO-World (yolov8m-worldv2.pt) multi-class detector
+    ├── color_detector.py    # Lab + HSV foreground-novelty color classification
+    ├── detector.py          # Hybrid custom YOLO + YOLO-World open-vocabulary detector
+    ├── device_utils.py      # Portable GPU/MPS/ROCm/CPU auto-detection & VRAM defaults
     ├── hand_detector.py     # MediaPipe Hands wrapper (VIDEO mode / solutions fallback)
     ├── holding_logic.py     # Resolution-independent HELD / NOT_HELD / UNKNOWN holding logic
     ├── speech_output.py     # Dedicated-thread pyttsx3 TTS engine with repeat suppression
@@ -28,50 +34,91 @@ Object-Detection-AI/
 
 ### Data Flow
 1. `WebcamStream` (`src/camera.py`) reads live BGR frames with `BUFFERSIZE = 1` without blocking.
-2. `ObjectDetector` (`src/detector.py`) loads `yolov8m-worldv2.pt` once and detects all configured open-vocabulary classes (`DEFAULT_TARGET_CLASSES` in `config.py`, plus any new object requested by voice).
-3. `annotate_detection_colors()` (`src/color_detector.py`) estimates dominant object color in HSV with outer-ring background subtraction, and `DetectionStabilizer` smooths bounding boxes and color votes.
+2. `ObjectDetector` (`src/detector.py`) auto-selects the best compute device (`src/device_utils.py`) and runs in **hybrid** mode when `models/writing_tools_best.pt` (3-class specialist: `pen`, `pencil`, `marker`) or `models/everyday_custom_best.pt` is present — combining fine-tuned writing-tool accuracy with `YOLO-World` (`yolov8m-worldv2.pt`) open-vocabulary fallback for all remaining everyday classes and spoken voice additions.
+3. `annotate_detection_colors()` (`src/color_detector.py`) combines **CIELAB background novelty weighting** and **HSV + Lab perceptual chroma gating** to estimate true foreground color on thin/diagonal pens without confusing dim black plastics or specular glare.
 4. `HandDetector` (`src/hand_detector.py`) downscales frames up to `hand_inference_max_width` (`640` px), runs MediaPipe Hands (`RunningMode.VIDEO` with monotonic timestamps when supported), and projects 21 landmarks back to original frame pixels.
 5. `assess_scene()` (`src/holding_logic.py`) computes hand-size-normalized landmark distances, grip geometry, and partial-occlusion guards to produce explicit **`HELD`**, **`NOT_HELD`**, or **`UNKNOWN`** outcomes.
 6. `ObjectDetectionApp` (`src/application.py`) updates `SharedDetectionState` asynchronously and renders the OpenCV HUD using single-copy ROI blending (`render_hud`).
-7. `VoiceAssistant` (`src/voice_assistant.py`) listens in a dedicated thread, parses single/multi-word/compound color queries, reads the latest `SceneAssessment` (never guessing), and sends non-repetitive answers to `SpeechOutput` (`src/speech_output.py`).
+7. `VoiceAssistant` (`src/voice_assistant.py`) stays active continuously with pipelined async STT capture (`voice-stt-worker`), clamped dynamic mic calibration, transient stream auto-recovery, and responsive `200` WPM `SpeechOutput` (`src/speech_output.py`).
 
 ---
 
-## Installation (Windows PowerShell)
+## Installation (Windows & Linux, Multi-Hardware)
 
 **Recommended Python:** Python **3.11** (official prebuilt `mediapipe` wheels work out of the box). Python 3.13+ is also supported with `audioop-lts` / `standard-aifc` in `requirements.txt` and MediaPipe's `HandLandmarker` fallback.
 
 ```powershell
 # 1. Navigate into the project folder
-cd "c:\Users\TUF\OneDrive\Desktop\object recognition\Object-Detection-AI"
+cd "Object-Detection-AI"
 
-# 2. Create and activate a virtual environment (Python 3.11 preferred; works on 3.13 too)
+# 2. Create and activate a virtual environment
 python -m venv .venv
+# Windows PowerShell:
 .\.venv\Scripts\Activate.ps1
+# Linux / macOS bash/zsh:
+# source .venv/bin/activate
 
-# 3. Upgrade pip and install dependencies
+# 3. Install portable base dependencies (CPU-ready & Apple Silicon MPS-ready)
 python -m pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-> **Note on PyAudio (Windows):** `pip install PyAudio` installs prebuilt wheels on Windows for Python 3.11–3.13. If you encounter an installation error, update `pip` first or install without microphone support and pass `--no-voice`.
-> **First launch internet requirement:** On the very first run, Ultralytics downloads `yolov8m-worldv2.pt` and CLIP text encoder assets (and MediaPipe downloads `hand_landmarker.task` if using the newer Tasks API). Subsequent runs use the cached model files.
+### Optional Hardware Acceleration Setup
+`requirements.txt` stays hardware-neutral so CPU-only and macOS installs never pull unwanted driver dependencies. To enable GPU acceleration for faster training and inference:
+
+- **NVIDIA GPU (Windows / Linux — CUDA):**
+  Install official PyTorch CUDA wheels matching your driver from [pytorch.org](https://pytorch.org/get-started/locally/), for example CUDA 12.6:
+  ```powershell
+  pip install --force-reinstall --no-deps --index-url https://download.pytorch.org/whl/cu126 torch torchvision
+  ```
+- **AMD GPU (Linux — ROCm):**
+  Install PyTorch ROCm wheels (`rocm6.x`) from PyTorch's official selector (`pip install --force-reinstall --no-deps --index-url https://download.pytorch.org/whl/rocm6.2 torch torchvision`). *(On Windows without ROCm, the app automatically falls back to CPU safely.)*
+- **Apple Silicon (macOS — MPS):**
+  Standard macOS PyTorch wheels installed by `pip install -r requirements.txt` include `mps` support automatically.
+- **CPU-only Systems:**
+  No extra packages needed; `--device auto` automatically selects `"cpu"` and conservative fallback settings.
+
+> **Note on PyAudio (Windows/Linux):** `pip install PyAudio` installs prebuilt wheels on Windows. On Ubuntu/Debian Linux you may need `sudo apt-get install portaudio19-dev python3-pyaudio` first, or pass `--no-voice`.
+> **First launch internet requirement:** On the first run, Ultralytics downloads model weights and CLIP text encoder assets (and MediaPipe downloads `hand_landmarker.task` when using the Tasks API). Subsequent runs use cached files.
 
 ---
 
 ## How to Run
 
 ```powershell
-# Standard launch (webcam + all-object detection + hands + voice assistant)
+# Standard launch (auto-detects GPU/MPS/CPU and uses hybrid mode if custom model exists)
 python main.py
 
 # Optional flags:
-python main.py --camera 0 --width 1280 --height 720 --imgsz 640 --conf 0.14
+python main.py --device auto --detector-mode auto --imgsz 640 --conf 0.14 --custom-conf 0.15
+python main.py --detector-mode yolo-world   # Force pretrained open-vocabulary YOLO-World only
+python main.py --detector-mode custom       # Run only the fine-tuned custom model
+python main.py --device cpu                 # Force CPU inference
+python main.py --camera 0 --width 1280 --height 720
 python main.py --hand-conf 0.55 --hold-norm 0.35 --mic-index 0
 python main.py --fullscreen                # Launch directly in full-screen display mode
 python main.py --no-voice                  # Start muted (press V in window to enable)
 python main.py --no-color                  # Disable HSV color prefixing
+python main.py --no-small-roi              # Disable automatic zoomed hand-ROI pass
 python main.py --classes pen cup bottle    # Restrict detection to specific classes
+```
+
+## Custom Dataset Collection & Portable Fine-Tuning
+
+```powershell
+# 1. Capture & label real webcam images of YOUR pens, pencils & markers ([T] countdown timer, [R] reuse box, [B] background)
+python training/collect_webcam.py --preset writing_tools
+
+# 2. Prepare unified 3-class writing-tools dataset (LVIS + OpenImages + datasets/external + datasets/webcam_custom)
+python training/prepare_datasets.py --preset writing_tools --cleanup-cache
+
+# 3. (Recommended) Add multi-scale zoomed, horizontal, diagonal & occluded crops
+python training/boost_pen_pencil.py --dataset-dir datasets/writing_tools
+
+# 4. Fine-tune portable 3-class YOLO detector (CUDA / ROCm / MPS / CPU auto-detected, erasing=0.0 for thin pens)
+python training/train_custom.py --preset writing_tools --epochs 20
+# Optional overrides for low-RAM/CPU or custom GPUs:
+# python training/train_custom.py --preset writing_tools --device cpu --batch 4 --imgsz 416 --workers 2 --no-amp
 ```
 
 ## Configuration Options
@@ -80,9 +127,13 @@ All runtime settings live in `AppConfig` (`config.py`), with key settings expose
 
 | Setting / CLI Flag | Default | Purpose |
 |---|---|---|
+| `compute_device` / `--device` | `"auto"` | Auto-selects `cuda:0` (CUDA/ROCm), `mps`, `xpu`, or `cpu` |
+| `detector_mode` / `--detector-mode` | `"auto"` | `"auto"` (`hybrid` if custom weights exist), `"hybrid"`, `"custom"`, or `"yolo-world"` |
+| `custom_model_path` / `--custom-model` | `"models/writing_tools_best.pt"` | Fine-tuned custom YOLO checkpoint path (`writing_tools_best.pt` or `everyday_custom_best.pt`) |
+| `custom_confidence_threshold` / `--custom-conf` | `0.12` | Base custom model floor (`0.12` small pen/pencil/marker, `0.32` larger trained objects) |
 | `yolo_model_name` / `--model` | `"yolov8m-worldv2.pt"` | Open-vocabulary YOLO-World weights path |
-| `yolo_image_size` / `--imgsz` | `640` | YOLO input image size (smaller = higher FPS) |
-| `confidence_threshold` / `--conf` | `0.14` | Base object confidence (`0.05`–`0.95`; `0.22` normal, `0.34` phones/scene) |
+| `yolo_image_size` / `--imgsz` | `800` | YOLO inference image size (`800` on GPU for small objects, auto-capped cleanly on CPU) |
+| `confidence_threshold` / `--conf` | `0.11` | Base YOLO-World confidence (`0.11` small items, `0.18` normal, `0.32` scene, `0.45` strict phones) |
 | `frame_width`, `frame_height` / `--width`, `--height` | `1280`, `720` | Requested webcam capture resolution |
 | `fullscreen` / `--fullscreen` | `False` | Start in full-screen display (`F` toggles anytime; resizable window by default) |
 | `min_hand_detection_confidence` / `--hand-conf` | `0.5` | Minimum MediaPipe hand confidence |
@@ -122,7 +173,7 @@ Once the window opens and the HUD shows `Voice: Listening...`, speak clearly int
 | *"Is there a red pen and a blue pen?"* | Checks compound multi-color queries individually without guessing. |
 | *"Is my hand visible?"* | Reports how many hands MediaPipe currently sees. |
 | *"What is the status?"* | Summarizes objects, hand visibility, and held items. |
-| *"Help"* / *"Repeat"* | Lists example voice questions or repeats the last spoken answer. |
+| *"Help"* / *"Repeat"* / *"Recalibrate mic"* | Lists example voice questions, repeats the last answer, or recalibrates mic sensitivity |
 | *"Quit"* / *"Exit"* | Speaks goodbye and shuts down cleanly. |
 
 > **Dynamic Open-Vocabulary Lookup:** If you ask about an item not yet in `DEFAULT_TARGET_CLASSES` (for example, *"Can you see a stapler?"* or *"Do you see a banana?"*), the assistant dynamically registers that class on the running YOLO-World detector so subsequent frames detect it.
