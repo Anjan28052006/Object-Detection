@@ -157,13 +157,31 @@ SMALL_HANDHELD_CLASSES: frozenset[str] = frozenset(
         "earbuds",
         "usb drive",
         "spoon",
+        "eraser",
+        "scissors",
+        "stapler",
+        "charger",
+        "flashlight",
+        "apple",
+        "orange",
     }
 )
-NORMAL_OBJECT_MIN_SCORE: float = 0.22
+NORMAL_OBJECT_MIN_SCORE: float = 0.18
 HIGH_CONFIDENCE_CLASSES: frozenset[str] = NON_HOLDABLE_CLASSES | frozenset(
-    {"laptop", "keyboard", "cell phone", "remote", "glasses", "card", "wallet", "book"}
+    {"laptop", "keyboard", "glasses", "card", "wallet", "book"}
 )
-HIGH_CONFIDENCE_MIN_SCORE: float = 0.34
+HIGH_CONFIDENCE_MIN_SCORE: float = 0.30
+# Classes where open-vocabulary YOLO-World tends to hallucinate on hands or random rectangular indoor items.
+STRICT_WORLD_CLASSES: frozenset[str] = frozenset({"cell phone", "remote"})
+STRICT_WORLD_MIN_SCORE: float = 0.45
+# Flat rectangular objects cannot physically appear as super-skinny stick/pen shapes (>= 2.8:1).
+ASPECT_CAPPED_FLAT_CLASSES: frozenset[str] = frozenset(
+    {"cell phone", "remote", "wallet", "card", "tablet"}
+)
+FLAT_CLASS_MAX_ASPECT_RATIO: float = 2.8
+# Trained classes that still benefit from keeping YOLO-World active alongside custom weights
+# as a dual detector ensemble (merged cleanly via cross-model NMS).
+DUAL_WORLD_ENSEMBLE_CLASSES: frozenset[str] = frozenset({"pen", "pencil", "marker", "keys"})
 
 
 # Friendly spoken-word aliases normalized to our active vocabulary labels.
@@ -189,10 +207,20 @@ CLASS_ALIASES: dict[str, str] = {
     "id card": "card",
     "ballpoint": "pen",
     "ballpoint pen": "pen",
+    "gel pen": "pen",
     "ink pen": "pen",
     "fountain pen": "pen",
+    "writing pen": "pen",
     "mechanical pencil": "pencil",
+    "colored pencil": "pencil",
+    "coloured pencil": "pencil",
+    "lead pencil": "pencil",
     "sharpie": "marker",
+    "marker pen": "marker",
+    "highlighter pen": "marker",
+    "sketch pen": "marker",
+    "whiteboard marker": "marker",
+    "permanent marker": "marker",
     "notepad": "notebook",
     "wristwatch": "watch",
     "smartwatch": "watch",
@@ -261,18 +289,25 @@ class AppConfig:
     window_name: str = "Real-Time Voice-Controlled Object Detection"
     fullscreen: bool = False
 
-    # YOLO-World detector settings (yolov8m @ 640 with 55 classes is ~189ms/frame
-    # and eliminates yolov8s false-positive cell phone / glasses hallucinations)
+    # Compute device & hybrid detection settings (auto-detects CUDA/ROCm/MPS/CPU cleanly)
+    compute_device: str = "auto"
+    detector_mode: str = "auto"  # "auto" | "hybrid" | "custom" | "yolo-world"
+    custom_model_path: Optional[Path] = MODELS_DIR / "writing_tools_best.pt"
+    custom_confidence_threshold: float = 0.12
+    open_vocab_fallback_stride: int = 0  # 0 = auto (stride 2 GPU, stride 3 CPU)
+    enable_small_hand_roi: bool = True
+
+    # YOLO-World detector settings (used directly or as open-vocabulary fallback)
     yolo_model_name: str = "yolov8m-worldv2.pt"
-    confidence_threshold: float = 0.14
-    yolo_image_size: int = 640
+    confidence_threshold: float = 0.11
+    yolo_image_size: int = 800
     target_classes: Tuple[str, ...] = field(default_factory=lambda: DEFAULT_TARGET_CLASSES)
 
     # Temporal stabilization settings (prevents flickering boxes & 1-frame spikes)
     stabilizer_iou_threshold: float = 0.20
-    stabilizer_max_missed_frames: int = 4
+    stabilizer_max_missed_frames: int = 5
     stabilizer_min_confirm_frames: int = 2
-    stabilizer_immediate_confidence: float = 0.40
+    stabilizer_immediate_confidence: float = 0.26
     stabilizer_bbox_alpha: float = 0.55
     holding_grace_frames: int = 2
 
@@ -304,12 +339,15 @@ class AppConfig:
     voice_mic_device_index: Optional[int] = None
     voice_listen_timeout_s: float = 1.0
     voice_phrase_time_limit_s: float = 6.0
-    voice_ambient_adjust_s: float = 0.6
-    voice_pause_threshold_s: float = 0.6
-    voice_echo_guard_s: float = 0.45
-    speech_rate: int = 175
+    voice_ambient_adjust_s: float = 0.4
+    voice_pause_threshold_s: float = 0.72
+    voice_echo_guard_s: float = 0.28
+    voice_energy_min: float = 75.0
+    voice_energy_max: float = 260.0
+    voice_language: str = "en-US"
+    speech_rate: int = 200
     speech_volume: float = 1.0
-    repeat_speech_cooldown_s: float = 4.0
+    repeat_speech_cooldown_s: float = 3.0
     enable_gemini_fallback: bool = False  # Optional; basic answers never depend on Gemini
     gemini_model: str = "gemini-2.5-flash"
 
