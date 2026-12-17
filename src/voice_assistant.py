@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import os
+import queue
 import re
 import threading
 import time
@@ -181,17 +182,21 @@ def extract_target_object(
             if c.endswith(("s", "x", "ch", "sh")):
                 lookup[c + "es"] = c
     for alias, canonical in aliases.items():
-        lookup[alias.lower()] = canonical.lower()
+        a_low = alias.lower()
+        c_low = canonical.lower()
+        lookup[a_low] = c_low
+        if not a_low.endswith("s"):
+            lookup[a_low + "s"] = c_low
 
     for candidate in sorted(lookup.keys(), key=len, reverse=True):
         if re.search(rf"\b{re.escape(candidate)}\b", cleaned):
             return lookup[candidate]
 
-    # Strip trailing location/filler phrases before extracting an unseen object noun.
+    # Strip trailing location/filler phrases (only end-anchored `here`/`there` so "is there a ..." stays intact).
     trimmed = re.sub(
-        r"\s+(?:right now|now|please|here|there|on screen|on the screen|in the screen|"
+        r"\s+(?:right now|now|please|on screen|on the screen|in the screen|"
         r"in the frame|on camera|in front of you|in front of me|on the desk|on my desk|"
-        r"on the table|in my hand)\b.*$",
+        r"on the table|in my hand)\b.*$|\s+(?:here|there)$",
         "",
         cleaned,
     ).strip()
@@ -232,6 +237,16 @@ def extract_target_object(
         "with",
         "only",
         "all",
+        "a",
+        "an",
+        "the",
+        "my",
+        "any",
+        "some",
+        "two",
+        "three",
+        "four",
+        "five",
         "focused",
         "camera",
         "frame",
@@ -361,11 +376,13 @@ def parse_intent(
     if re.search(r"\b(quit|exit|close app|close program|stop program|goodbye|bye|shut down)\b", low):
         return ParsedIntent(kind="exit", raw_text=raw)
 
-    # 2. Help / Repeat
+    # 2. Help / Repeat / Mic recalibrate
     if re.search(r"\b(help|what can i ask|what commands|what can you do)\b", low):
         return ParsedIntent(kind="help", raw_text=raw)
     if re.search(r"\b(repeat|say that again|say again|what did you say)\b", low):
         return ParsedIntent(kind="repeat", raw_text=raw)
+    if re.search(r"\b(?:recalibrate|calibrate\s+(?:the\s+)?mic(?:rophone)?|reset\s+mic)\b", low):
+        return ParsedIntent(kind="calibrate", raw_text=raw)
 
     # 3. Clear / remove focus (checked before list_objects because "show all objects" overlaps)
     if re.search(
@@ -640,6 +657,9 @@ def answer_intent(
     if intent.kind == "repeat":
         return last_answer or "I have not answered any question yet."
 
+    if intent.kind == "calibrate":
+        return "Recalibrating microphone for clearer hearing."
+
     if intent.kind == "clear_focus":
         return "Focus cleared. Showing all objects normally."
 
@@ -906,8 +926,70 @@ def answer_intent(
     )
 
 
+def select_best_transcript(
+    stt_response: object,
+    known_classes: Sequence[str],
+    aliases: Dict[str, str] = CLASS_ALIASES,
+) -> str:
+    """Choose the best domain-valid hypothesis when Google STT returns alternatives."""
+    if isinstance(stt_response, str):
+        return stt_response.strip()
+    if not isinstance(stt_response, dict):
+        return ""
+    alts = stt_response.get("alternative")
+    if not isinstance(alts, list) or not alts:
+        return ""
+
+    candidates: List[str] = []
+    for entry in alts[:5]:
+        if isinstance(entry, dict):
+            txt = str(entry.get("transcript", "")).strip()
+            if txt:
+                candidates.append(txt)
+    if not candidates:
+        return ""
+
+    known_set = {c.lower() for c in known_classes} | {k.lower() for k in aliases}
+    alias_targets = {v.lower() for v in aliases.values()}
+    known_and_aliased = known_set | alias_targets
+
+    best_cand = candidates[0]
+    best_rank = -1
+    for cand in candidates:
+        parsed = parse_intent(cand, known_classes=known_classes, aliases=aliases, gemini_fallback=False)
+        if parsed.kind == "unknown":
+            rank = 0
+        elif parsed.target_object is not None and parsed.target_object in known_and_aliased:
+            rank = 3
+        elif parsed.kind in {
+            "set_focus",
+            "clear_focus",
+            "what_holding",
+            "list_objects",
+            "list_colors",
+            "hand_visibility",
+            "status",
+            "exit",
+            "help",
+            "repeat",
+            "calibrate",
+        }:
+            rank = 2
+        elif parsed.target_color is not None or parsed.target_object is not None:
+            rank = 1
+        else:
+            rank = 1
+
+        if rank > best_rank:
+            best_rank = rank
+            best_cand = cand
+            if best_rank == 3:
+                break
+    return best_cand
+
+
 class VoiceAssistant:
-    """Background voice listener using SpeechRecognition and Google STT."""
+    """Background voice listener using SpeechRecognition and pipelined async STT."""
 
     def __init__(
         self,
@@ -917,12 +999,15 @@ class VoiceAssistant:
         enabled: bool = True,
         listen_timeout_s: float = 1.0,
         phrase_time_limit_s: float = 6.0,
-        ambient_adjust_s: float = 0.6,
-        pause_threshold_s: float = 0.6,
-        echo_guard_s: float = 0.45,
+        ambient_adjust_s: float = 0.4,
+        pause_threshold_s: float = 0.72,
+        echo_guard_s: float = 0.28,
         mic_device_index: Optional[int] = None,
         enable_gemini_fallback: bool = False,
         gemini_model: str = "gemini-2.5-flash",
+        energy_min: float = 75.0,
+        energy_max: float = 260.0,
+        language: str = "en-US",
     ) -> None:
         self.shared_state = shared_state
         self.speech_output = speech_output
@@ -935,11 +1020,18 @@ class VoiceAssistant:
         self.mic_device_index = mic_device_index
         self.enable_gemini_fallback = enable_gemini_fallback
         self.gemini_model = gemini_model
+        self.energy_min = energy_min
+        self.energy_max = energy_max
+        self.language = language
 
         self._enabled = enabled
         self._enabled_lock = threading.Lock()
         self._stop_event = threading.Event()
+        self._recalibrate_event = threading.Event()
+        self._audio_queue: queue.Queue[Optional[Tuple[object, float]]] = queue.Queue(maxsize=2)
         self._thread: Optional[threading.Thread] = None
+        self._stt_thread: Optional[threading.Thread] = None
+        self._recognizer = None
         self._mic_failed: bool = False
         self.available: bool = False
 
@@ -963,8 +1055,12 @@ class VoiceAssistant:
         self.set_enabled(new_val)
         return new_val
 
+    def request_recalibrate(self) -> None:
+        """Schedule a fast ambient-noise recalibration on the active mic stream."""
+        self._recalibrate_event.set()
+
     def start(self) -> bool:
-        """Start the background speech recognition thread."""
+        """Start the background mic capture and STT recognition threads."""
         if self._thread is not None and self._thread.is_alive():
             return self.available
 
@@ -975,46 +1071,129 @@ class VoiceAssistant:
             return False
 
         self._stop_event.clear()
+        self._recalibrate_event.clear()
+        self._stt_thread = threading.Thread(target=self._stt_loop, name="voice-stt-worker", daemon=True)
+        self._stt_thread.start()
         self._thread = threading.Thread(target=self._listen_loop, name="voice-assistant", daemon=True)
         self._thread.start()
         return True
 
+    def _enqueue_audio(self, audio: object) -> None:
+        item = (audio, time.monotonic())
+        while self._audio_queue.full():
+            try:
+                self._audio_queue.get_nowait()
+            except queue.Empty:
+                break
+        try:
+            self._audio_queue.put_nowait(item)
+        except queue.Full:
+            pass
+
+    def _stt_loop(self) -> None:
+        """Process captured phrases asynchronously so the microphone never misses the next phrase."""
+        assert sr is not None
+        while not self._stop_event.is_set():
+            try:
+                item = self._audio_queue.get(timeout=0.25)
+            except queue.Empty:
+                continue
+            if item is None:
+                break
+            audio, captured_at = item
+            if self._stop_event.is_set() or not self.is_enabled:
+                continue
+            if (time.monotonic() - captured_at) > 8.0:
+                continue
+            rec = self._recognizer
+            if rec is None:
+                continue
+            self._process_audio(rec, audio)
+            if not self._stop_event.is_set():
+                if not self.is_enabled:
+                    self.shared_state.set_voice_status("Muted (Press V)")
+                elif self.speech_output.is_actively_speaking(self.echo_guard_s):
+                    self.shared_state.set_voice_status("Speaking...")
+                elif self.available:
+                    self.shared_state.set_voice_status("Listening...")
+
+    def _open_microphone(self):
+        assert sr is not None
+        try:
+            if self.mic_device_index is not None:
+                return sr.Microphone(device_index=self.mic_device_index, sample_rate=16000)
+            return sr.Microphone(sample_rate=16000)
+        except Exception:
+            if self.mic_device_index is not None:
+                return sr.Microphone(device_index=self.mic_device_index)
+            return sr.Microphone()
+
+    def _calibrate_threshold(self, recognizer, source, duration: float) -> float:
+        recognizer.adjust_for_ambient_noise(source, duration=duration)
+        clamped = min(
+            self.energy_max,
+            max(self.energy_min, float(recognizer.energy_threshold)),
+        )
+        recognizer.energy_threshold = clamped
+        return clamped
+
     def _listen_loop(self) -> None:
         assert sr is not None
         recognizer = sr.Recognizer()
-        recognizer.dynamic_energy_threshold = True
+        # Disable in-utterance dynamic threshold adjustment because loud spoken words
+        # inside SpeechRecognition._listen() inflate energy_threshold >1500 and make
+        # the recognizer deaf to all follow-up questions after the first one.
+        recognizer.dynamic_energy_threshold = False
         recognizer.pause_threshold = self.pause_threshold_s
-        recognizer.non_speaking_duration = min(0.4, self.pause_threshold_s)
+        recognizer.phrase_threshold = 0.18
+        recognizer.non_speaking_duration = min(0.38, max(0.20, self.pause_threshold_s * 0.52))
+        self._recognizer = recognizer
 
         if not self.is_enabled:
             self.shared_state.set_voice_status("Muted (Press V)")
 
+        opened_once = False
+        consecutive_errors = 0
+
         while not self._stop_event.is_set():
             if not self.is_enabled:
-                time.sleep(0.15)
+                time.sleep(0.12)
                 continue
 
-            # Keep ONE microphone stream open while listening so words are not
+            # Keep ONE microphone stream open while listening so words are never
             # clipped every second by closing and reopening PyAudio.
             try:
-                microphone = (
-                    sr.Microphone(device_index=self.mic_device_index)
-                    if self.mic_device_index is not None
-                    else sr.Microphone()
-                )
+                microphone = self._open_microphone()
                 with microphone as source:
                     self.shared_state.set_voice_status("Calibrating mic...")
-                    recognizer.adjust_for_ambient_noise(source, duration=self.ambient_adjust_s)
-                    recognizer.energy_threshold = max(120.0, float(recognizer.energy_threshold))
+                    base_energy = self._calibrate_threshold(recognizer, source, duration=self.ambient_adjust_s)
+                    opened_once = True
+                    consecutive_errors = 0
                     self.available = True
                     self._mic_failed = False
-                    print(f"[VOICE] Microphone ready (energy threshold: {recognizer.energy_threshold:.0f}).")
+                    print(f"[VOICE] Microphone ready ({source.SAMPLE_RATE} Hz, threshold={base_energy:.0f}).")
 
+                    idle_timeouts = 0
                     while not self._stop_event.is_set() and self.is_enabled:
-                        # Avoid transcribing our own pyttsx3 audio output.
+                        if self._recalibrate_event.is_set():
+                            self._recalibrate_event.clear()
+                            base_energy = self._calibrate_threshold(recognizer, source, duration=min(0.4, self.ambient_adjust_s))
+                            idle_timeouts = 0
+                            print(f"[VOICE] Microphone recalibrated (threshold={base_energy:.0f}).")
+                            continue
+
+                        # Drain & discard live mic chunks during TTS playback + echo guard
+                        # so stale speaker audio never triggers a false transcription afterward.
                         if self.speech_output.is_actively_speaking(self.echo_guard_s):
                             self.shared_state.set_voice_status("Speaking...")
-                            time.sleep(0.1)
+                            stream = getattr(source, "stream", None)
+                            if stream is not None:
+                                try:
+                                    stream.read(source.CHUNK)
+                                except Exception:
+                                    time.sleep(0.05)
+                            else:
+                                time.sleep(0.05)
                             continue
 
                         self.shared_state.set_voice_status("Listening...")
@@ -1025,16 +1204,27 @@ class VoiceAssistant:
                                 phrase_time_limit=self.phrase_time_limit_s,
                             )
                         except sr.WaitTimeoutError:
+                            idle_timeouts += 1
+                            if idle_timeouts >= 6:
+                                idle_timeouts = 0
+                                base_energy = self._calibrate_threshold(recognizer, source, duration=0.25)
                             continue
 
+                        idle_timeouts = 0
                         if self._stop_event.is_set() or not self.is_enabled:
                             break
-                        if self.speech_output.is_actively_speaking(self.echo_guard_s):
+                        if self.speech_output.is_actively_speaking(0.05):
                             continue
 
-                        self._process_audio(recognizer, audio)
+                        self._enqueue_audio(audio)
             except Exception as exc:
+                consecutive_errors += 1
                 self.available = False
+                if opened_once and consecutive_errors <= 3 and not self._stop_event.is_set():
+                    self.shared_state.set_voice_status("Reconnecting mic...")
+                    print(f"[WARNING] Microphone glitch ({exc}); retrying ({consecutive_errors}/3)...")
+                    time.sleep(0.8)
+                    continue
                 self._mic_failed = True
                 self.shared_state.set_voice_status(f"Mic unavailable ({type(exc).__name__})")
                 print(f"[WARNING] Microphone unavailable: {exc}")
@@ -1047,7 +1237,17 @@ class VoiceAssistant:
         assert sr is not None
         self.shared_state.set_voice_status("Recognizing...")
         try:
-            transcript = recognizer.recognize_google(audio)
+            raw_resp = recognizer.recognize_google(audio, language=self.language, show_all=True)
+            classes = self.detector.classes if self.detector is not None else ["pen"]
+            transcript = select_best_transcript(raw_resp, known_classes=classes)
+            if not transcript:
+                return
+        except TypeError:
+            # Fallback if a mock/alternate recognizer does not accept show_all=True.
+            try:
+                transcript = recognizer.recognize_google(audio, language=self.language)
+            except sr.UnknownValueError:
+                return
         except sr.UnknownValueError:
             return
         except sr.RequestError as exc:
@@ -1078,6 +1278,8 @@ class VoiceAssistant:
             new_focus = FocusTarget(color=intent.target_color, label=intent.target_object)
             if new_focus.is_active:
                 self.shared_state.set_focus(new_focus)
+        elif intent.kind == "calibrate":
+            self.request_recalibrate()
 
         assessment, _ = self.shared_state.get_assessment()
         prev_answer = self.shared_state.snapshot_ui().get("last_answer", "")
@@ -1088,7 +1290,7 @@ class VoiceAssistant:
 
         self.shared_state.record_exchange(transcript, answer)
         signature = assessment.state_fingerprint() if assessment is not None else None
-        force_speak = intent.kind in {"exit", "help", "repeat", "set_focus", "clear_focus", "list_colors"}
+        force_speak = intent.kind in {"exit", "help", "repeat", "calibrate", "set_focus", "clear_focus", "list_colors"}
         spoken = self.speech_output.speak(
             answer,
             state_signature=signature,
@@ -1102,8 +1304,15 @@ class VoiceAssistant:
             self.shared_state.request_exit()
 
     def stop(self) -> None:
-        """Stop the background voice thread cleanly."""
+        """Stop the background voice capture and STT threads cleanly."""
         self._stop_event.set()
+        try:
+            self._audio_queue.put_nowait(None)
+        except queue.Full:
+            pass
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=2.0)
+        if self._stt_thread is not None and self._stt_thread.is_alive():
+            self._stt_thread.join(timeout=2.0)
         self._thread = None
+        self._stt_thread = None
