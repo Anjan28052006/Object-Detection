@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Tuple
+from typing import Optional, Tuple
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -141,6 +141,43 @@ CLASS_ALIASES: dict[str, str] = {
 }
 
 
+CANONICAL_COLORS: Tuple[str, ...] = (
+    "red",
+    "orange",
+    "yellow",
+    "green",
+    "blue",
+    "purple",
+    "pink",
+    "brown",
+    "black",
+    "white",
+    "gray",
+)
+
+# Spoken color aliases normalized to CANONICAL_COLORS.
+COLOR_ALIASES: dict[str, str] = {
+    "grey": "gray",
+    "silver": "gray",
+    "crimson": "red",
+    "scarlet": "red",
+    "maroon": "red",
+    "navy": "blue",
+    "cyan": "blue",
+    "teal": "green",
+    "lime": "green",
+    "violet": "purple",
+    "magenta": "pink",
+    "gold": "yellow",
+    "golden": "yellow",
+    "tan": "brown",
+    "beige": "brown",
+}
+
+# Classes that should not be prefixed with a dominant color tag on screen by default.
+COLOR_SKIP_CLASSES: frozenset[str] = frozenset({"person"})
+
+
 @dataclass
 class AppConfig:
     """Central runtime configuration for camera, models, holding logic, and voice."""
@@ -170,21 +207,28 @@ class AppConfig:
     max_num_hands: int = 2
     min_hand_detection_confidence: float = 0.5
     min_hand_tracking_confidence: float = 0.5
+    hand_min_certain_confidence: float = 0.65
+    hand_inference_max_width: int = 640
+    hand_use_video_mode: bool = True
     hand_landmarker_task_path: Path = MODELS_DIR / "hand_landmarker.task"
     hand_landmarker_model_url: str = (
         "https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
         "hand_landmarker/float16/1/hand_landmarker.task"
     )
 
-    # Spatial holding threshold & occlusion settings
+    # Spatial holding threshold & occlusion settings (resolution-independent)
+    holding_norm_threshold: float = 0.35
+    uncertain_norm_margin: float = 0.25
     holding_distance_threshold_px: float = 55.0
     uncertain_distance_margin_px: float = 20.0
     min_certain_object_confidence: float = 0.35
     edge_occlusion_margin_px: int = 8
+    edge_occlusion_margin_ratio: float = 0.012
     max_holdable_frame_area_ratio: float = 0.45
 
     # Voice recognition & speech output settings
     voice_enabled_on_start: bool = True
+    voice_mic_device_index: Optional[int] = None
     voice_listen_timeout_s: float = 1.0
     voice_phrase_time_limit_s: float = 6.0
     voice_ambient_adjust_s: float = 0.6
@@ -196,9 +240,15 @@ class AppConfig:
     enable_gemini_fallback: bool = False  # Optional; basic answers never depend on Gemini
     gemini_model: str = "gemini-2.5-flash"
 
+    # Color classification & focus filtering settings
+    enable_color_detection: bool = True
+    color_crop_margin_ratio: float = 0.16
+
     # Display colors (BGR for OpenCV)
     box_color_bgr: Tuple[int, int, int] = (0, 255, 0)
+    focused_box_color_bgr: Tuple[int, int, int] = (0, 255, 120)
     held_box_color_bgr: Tuple[int, int, int] = (0, 220, 0)
     uncertain_box_color_bgr: Tuple[int, int, int] = (0, 200, 255)
+    dimmed_box_color_bgr: Tuple[int, int, int] = (115, 115, 115)
     hand_landmark_color_bgr: Tuple[int, int, int] = (255, 180, 0)
     hand_connection_color_bgr: Tuple[int, int, int] = (255, 255, 255)

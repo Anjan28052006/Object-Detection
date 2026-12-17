@@ -11,12 +11,15 @@ import time
 from typing import Dict, List, Optional, Sequence, Tuple
 import urllib.request
 
-from config import CLASS_ALIASES
+from config import CANONICAL_COLORS, CLASS_ALIASES, COLOR_ALIASES
+from .color_detector import normalize_color_name
 from .detector import ObjectDetector
 from .holding_logic import (
     STATUS_HAND_UNAVAILABLE,
     STATUS_HELD,
     STATUS_UNCERTAIN,
+    FocusTarget,
+    ObjectHoldingResult,
     SceneAssessment,
 )
 from .speech_output import SpeechOutput
@@ -50,9 +53,11 @@ NUMBER_WORDS: Dict[str, int] = {
 class ParsedIntent:
     """Structured representation of a recognized spoken question or command."""
 
-    kind: str  # exit | help | repeat | status | hand_visibility | list_objects | what_holding | check_holding | check_presence | check_count | unknown
+    kind: str  # exit | help | repeat | clear_focus | set_focus | list_colors | status | hand_visibility | list_objects | what_holding | check_holding | check_presence | check_count | unknown
     target_object: Optional[str] = None
+    target_color: Optional[str] = None
     expected_count: Optional[int] = None
+    extra_targets: Tuple[Tuple[Optional[str], Optional[str]], ...] = ()
     raw_text: str = ""
 
 
@@ -63,10 +68,24 @@ class SharedDetectionState:
         self._lock = threading.Lock()
         self._assessment: Optional[SceneAssessment] = None
         self._updated_at: float = 0.0
+        self._focus_target: FocusTarget = FocusTarget()
         self.voice_status: str = "Initializing..."
         self.last_question: str = ""
         self.last_answer: str = ""
         self.exit_requested: bool = False
+
+    def set_focus(self, focus: FocusTarget) -> None:
+        with self._lock:
+            self._focus_target = focus
+            if self._assessment is not None:
+                self._assessment = self._assessment.with_focus(focus)
+
+    def clear_focus(self) -> None:
+        self.set_focus(FocusTarget())
+
+    def get_focus(self) -> FocusTarget:
+        with self._lock:
+            return self._focus_target
 
     def update_assessment(self, assessment: SceneAssessment) -> None:
         with self._lock:
@@ -94,6 +113,7 @@ class SharedDetectionState:
                 "voice_status": self.voice_status,
                 "last_question": self.last_question,
                 "last_answer": self.last_answer,
+                "focus_text": self._focus_target.describe(),
             }
 
     def request_exit(self) -> None:
@@ -177,8 +197,9 @@ def extract_target_object(
     ).strip()
 
     pattern = (
-        r"\b(?:holding|see|seeing|detect|detecting|find|spot|is there|are there|have)\s+"
-        r"(?:(?:a|an|the|my|any|some|\d+|two|three|four|five)\s+)?([a-z][a-z\s]{1,25})$"
+        r"\b(?:holding|see|seeing|detect|detecting|find|spot|is there|are there|have|"
+        r"focus\s+on|focus|track\s+only|track|only\s+show|show\s+only|highlight\s+only|highlight)\s+"
+        r"(?:(?:a|an|the|my|any|some|only|on|\d+|two|three|four|five)\s+)*([a-z][a-z\s]{1,28})$"
     )
     stop_words = {
         "anything",
@@ -191,7 +212,11 @@ def extract_target_object(
         "items",
         "thing",
         "things",
+        "one",
+        "ones",
         "stuff",
+        "color",
+        "colors",
         "hand",
         "hands",
         "it",
@@ -199,6 +224,15 @@ def extract_target_object(
         "that",
         "there",
         "screen",
+        "on",
+        "at",
+        "to",
+        "in",
+        "for",
+        "with",
+        "only",
+        "all",
+        "focused",
         "camera",
         "frame",
     }
@@ -209,6 +243,91 @@ def extract_target_object(
             return aliases.get(noun, noun)
 
     return None
+
+
+def extract_color_and_target(
+    text: str,
+    known_classes: Sequence[str],
+    aliases: Dict[str, str] = CLASS_ALIASES,
+    color_aliases: Dict[str, str] = COLOR_ALIASES,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Extract an optional color constraint and multi-word object target from speech."""
+    cleaned = " ".join(re.sub(r"[^a-z0-9\s]", " ", text.lower()).split())
+    if not cleaned:
+        return None, None
+
+    color_lookup: Dict[str, str] = {c.lower(): c.lower() for c in CANONICAL_COLORS}
+    for alias, canonical in color_aliases.items():
+        color_lookup[alias.lower()] = normalize_color_name(canonical) or canonical.lower()
+
+    matched_color: Optional[str] = None
+    matched_token: Optional[str] = None
+    for token in sorted(color_lookup.keys(), key=len, reverse=True):
+        if re.search(rf"\b{re.escape(token)}\b", cleaned):
+            matched_color = color_lookup[token]
+            matched_token = token
+            break
+
+    if matched_color and matched_token:
+        stripped = re.sub(
+            rf"\b(?:(?:light|dark|bright|pale|deep)\s+)?{re.escape(matched_token)}\b",
+            " ",
+            cleaned,
+        )
+        stripped = " ".join(stripped.split())
+        target_obj = extract_target_object(stripped, known_classes, aliases=aliases)
+
+        # "orange" is both a color word and a fruit class; only treat bare "orange"
+        # as a fruit when no other object/color/focus cue is present.
+        if matched_color == "orange" and target_obj is None:
+            if not re.search(r"\b(color|colors|focus|highlight|track|only|items?|objects?|ones?|things?)\b", cleaned):
+                return None, "orange"
+
+        return matched_color, target_obj
+
+    return None, extract_target_object(cleaned, known_classes, aliases=aliases)
+
+
+def extract_compound_targets(
+    text: str,
+    known_classes: Sequence[str],
+    aliases: Dict[str, str] = CLASS_ALIASES,
+    color_aliases: Dict[str, str] = COLOR_ALIASES,
+) -> Tuple[Tuple[Optional[str], Optional[str]], ...]:
+    """Parse multiple color/object clauses connected by 'and' or 'or'."""
+    cleaned = " ".join(re.sub(r"[^a-z0-9\s]", " ", text.lower()).split())
+    if not re.search(r"\b(?:and|or)\b", cleaned):
+        return ()
+
+    parts = [p.strip() for p in re.split(r"\b(?:and|or)\b", cleaned) if p.strip()]
+    if len(parts) < 2:
+        return ()
+
+    parsed: List[Tuple[Optional[str], Optional[str]]] = []
+    for part in parts:
+        c, obj = extract_color_and_target(part, known_classes, aliases=aliases, color_aliases=color_aliases)
+        if c is not None or obj is not None:
+            parsed.append((c, obj))
+
+    if len(parsed) < 2:
+        return ()
+
+    # Propagate trailing object label backward for phrases like "a red and blue pen".
+    last_obj: Optional[str] = None
+    propagated: List[Tuple[Optional[str], Optional[str]]] = []
+    for c, obj in reversed(parsed):
+        if obj is not None:
+            last_obj = obj
+        elif c is not None and last_obj is not None:
+            obj = last_obj
+        propagated.append((c, obj))
+    propagated.reverse()
+
+    unique: List[Tuple[Optional[str], Optional[str]]] = []
+    for item in propagated:
+        if item not in unique:
+            unique.append(item)
+    return tuple(unique) if len(unique) >= 2 else ()
 
 
 def _extract_expected_count(text: str) -> Optional[int]:
@@ -248,7 +367,45 @@ def parse_intent(
     if re.search(r"\b(repeat|say that again|say again|what did you say)\b", low):
         return ParsedIntent(kind="repeat", raw_text=raw)
 
-    # 3. Hand visibility (do not steal object-in-hand queries like "can you see a pen in my hand?")
+    # 3. Clear focus (checked before list_objects because "show all objects" overlaps)
+    if re.search(
+        r"\b(?:clear focus|reset focus|stop focusing|unfocus|exit focus|cancel focus|no focus|"
+        r"show all(?:\s+(?:colors?|objects?|items?|things?|everything))?|show everything)\b",
+        low,
+    ):
+        return ParsedIntent(kind="clear_focus", raw_text=raw)
+
+    target_color, target_obj = extract_color_and_target(low, known_classes, aliases=aliases)
+    compound_targets = extract_compound_targets(low, known_classes, aliases=aliases)
+    expected_count = _extract_expected_count(low)
+
+    # 4. Set color / object focus ("focus on the red pen", "track only blue bottle", "focus on red")
+    if re.search(
+        r"\b(?:focus(?:\s+on)?|only\s+(?:focus(?:\s+on)?|show|track|highlight|detect)|"
+        r"track\s+only|show\s+only|highlight(?:\s+only)?|lock\s+on(?:\s+to)?)\b",
+        low,
+    ) or (
+        re.search(r"\btrack\s+(?:the|a|an)\b", low)
+        and (target_color is not None or target_obj is not None)
+    ):
+        if target_color is not None or target_obj is not None or "focus" in low:
+            return ParsedIntent(
+                kind="set_focus",
+                target_object=target_obj,
+                target_color=target_color,
+                raw_text=raw,
+            )
+
+    # 5. Color queries ("what colors can you see?", "what color is the pen?", "what color am I holding?")
+    if re.search(r"\b(what|which)\s+colors?\b", low) or re.search(r"\bcolor\s+of\b", low):
+        return ParsedIntent(
+            kind="list_colors",
+            target_object=target_obj,
+            target_color=target_color,
+            raw_text=raw,
+        )
+
+    # 6. Hand visibility (do not steal object-in-hand queries like "can you see a pen in my hand?")
     if (
         re.search(r"\b(hand|hands)\b", low)
         and re.search(r"\b(visible|see|seeing|detect|show|showing|there|how many)\b", low)
@@ -256,11 +413,11 @@ def parse_intent(
     ):
         return ParsedIntent(kind="hand_visibility", raw_text=raw)
 
-    # 4. General status
+    # 7. General status
     if re.search(r"\b(status|summary|report|what is happening|what s happening)\b", low):
         return ParsedIntent(kind="status", raw_text=raw)
 
-    # 5. List all visible objects on screen (broad natural English coverage)
+    # 8. List all visible objects on screen (broad natural English coverage)
     if re.search(
         r"\b(?:"
         r"(?:what|which)\s+(?:all\s+)?(?:objects?|things?|items?|stuff)\b|"
@@ -275,36 +432,66 @@ def parse_intent(
     ):
         return ParsedIntent(kind="list_objects", raw_text=raw)
 
-    target_obj = extract_target_object(low, known_classes, aliases=aliases)
-    expected_count = _extract_expected_count(low)
-
-    # 6. Holding queries ("am I holding a pen?", "what am I holding?", "is the cup in my hand?")
+    # 9. Holding queries ("am I holding a red pen?", "what am I holding?", "am I holding it?")
     if re.search(r"\b(holding|hold|in my hand|in hand|grasping|grabbing)\b", low):
-        if target_obj is None:
+        if target_obj is None and target_color is None and not compound_targets:
+            if re.search(r"\b(it|that|focused)\b", low) and not re.search(r"\bwhat\b", low):
+                return ParsedIntent(kind="check_holding", raw_text=raw)
             return ParsedIntent(kind="what_holding", raw_text=raw)
-        return ParsedIntent(kind="check_holding", target_object=target_obj, raw_text=raw)
-
-    # 7. Quantity queries ("are there two pens?", "how many cups?", "how many objects?")
-    if re.search(r"\bhow many\b", low) or (expected_count is not None and target_obj is not None):
-        if target_obj is None and re.search(r"\b(objects?|items?|things?)\b", low):
-            return ParsedIntent(kind="list_objects", raw_text=raw)
+        first_c, first_o = compound_targets[0] if compound_targets else (target_color, target_obj)
         return ParsedIntent(
-            kind="check_count",
-            target_object=target_obj,
-            expected_count=expected_count,
+            kind="check_holding",
+            target_object=first_o,
+            target_color=first_c,
+            extra_targets=compound_targets,
             raw_text=raw,
         )
 
-    # 8. Presence queries ("is there a pen?", "do you see a phone?", "find a bottle")
-    if target_obj is not None and re.search(
+    # 10. Quantity queries ("are there two red pens?", "how many blue cups?", "how many objects?")
+    if re.search(r"\bhow many\b", low) or (
+        expected_count is not None and (target_obj is not None or target_color is not None or bool(compound_targets))
+    ):
+        if target_obj is None and target_color is None and not compound_targets and re.search(r"\b(objects?|items?|things?)\b", low):
+            return ParsedIntent(kind="list_objects", raw_text=raw)
+        first_c, first_o = compound_targets[0] if compound_targets else (target_color, target_obj)
+        return ParsedIntent(
+            kind="check_count",
+            target_object=first_o,
+            target_color=first_c,
+            expected_count=expected_count,
+            extra_targets=compound_targets,
+            raw_text=raw,
+        )
+
+    # 11. Presence queries ("is there a red pen?", "do you see a blue phone?", "is it visible?")
+    if (target_obj is not None or target_color is not None or bool(compound_targets)) and re.search(
         r"\b(is there|are there|can you see|do you see|detect|find|spot|look for|see a|see any)\b",
         low,
     ):
-        return ParsedIntent(kind="check_presence", target_object=target_obj, raw_text=raw)
+        first_c, first_o = compound_targets[0] if compound_targets else (target_color, target_obj)
+        return ParsedIntent(
+            kind="check_presence",
+            target_object=first_o,
+            target_color=first_c,
+            extra_targets=compound_targets,
+            raw_text=raw,
+        )
 
-    # Even a bare object mention like "pen?" or "cell phone" checks presence.
-    if target_obj is not None:
-        return ParsedIntent(kind="check_presence", target_object=target_obj, raw_text=raw)
+    if target_obj is None and target_color is None and re.search(
+        r"\b(?:is|can\s+you\s+see|do\s+you\s+see)\s+(?:it|that)\b", low
+    ):
+        return ParsedIntent(kind="check_presence", raw_text=raw)
+
+    # Even a bare mention like "red pen?" or "cell phone" checks presence.
+    if target_obj is not None or target_color is not None or bool(compound_targets):
+        first_c, first_o = compound_targets[0] if compound_targets else (target_color, target_obj)
+        return ParsedIntent(
+            kind="check_presence",
+            target_object=first_o,
+            target_color=first_c,
+            extra_targets=compound_targets,
+            raw_text=raw,
+        )
 
     # 9. Optional Gemini NLU fallback ONLY when rule-based parsing could not classify
     if gemini_fallback and os.environ.get("GEMINI_API_KEY"):
@@ -326,9 +513,9 @@ def _parse_intent_with_gemini(
         return None
     prompt = (
         "Classify the user's computer-vision question into JSON with keys: "
-        "kind (one of: exit, help, repeat, status, hand_visibility, list_objects, what_holding, "
-        "check_holding, check_presence, check_count, unknown), "
-        "target_object (lowercase string or null), expected_count (int or null). "
+        "kind (one of: exit, help, repeat, clear_focus, set_focus, list_colors, status, "
+        "hand_visibility, list_objects, what_holding, check_holding, check_presence, check_count, unknown), "
+        "target_object (lowercase string or null), target_color (lowercase color name or null), expected_count (int or null). "
         f"Known object classes include: {', '.join(known_classes[:40])}. "
         f"User utterance: {json.dumps(text)}"
     )
@@ -353,6 +540,9 @@ def _parse_intent_with_gemini(
             "exit",
             "help",
             "repeat",
+            "clear_focus",
+            "set_focus",
+            "list_colors",
             "status",
             "hand_visibility",
             "list_objects",
@@ -365,9 +555,17 @@ def _parse_intent_with_gemini(
             return None
         target = data.get("target_object")
         target_str = str(target).strip().lower() if isinstance(target, str) and target.strip() else None
+        raw_color = data.get("target_color")
+        color_str = normalize_color_name(raw_color) if isinstance(raw_color, str) else ""
         count = data.get("expected_count")
         count_int = int(count) if isinstance(count, int) and count >= 0 else None
-        return ParsedIntent(kind=kind, target_object=target_str, expected_count=count_int, raw_text=text)
+        return ParsedIntent(
+            kind=kind,
+            target_object=target_str,
+            target_color=color_str or None,
+            expected_count=count_int,
+            raw_text=text,
+        )
     except Exception:
         return None
 
@@ -383,6 +581,43 @@ def _format_object_list(counts: Dict[str, int]) -> str:
     return ", ".join(items[:-1]) + f", and {items[-1]}"
 
 
+def _describe_target(target_color: Optional[str], target_object: Optional[str], with_article: bool = False) -> str:
+    if target_color and target_object:
+        phrase = f"{target_color} {target_object}"
+        return _article(phrase) if with_article else phrase
+    if target_color:
+        return f"any {target_color} object" if with_article else f"{target_color} objects"
+    if target_object:
+        return _article(target_object) if with_article else target_object
+    return "any object" if with_article else "objects"
+
+
+def _matching_results(
+    assessment: SceneAssessment,
+    target_color: Optional[str],
+    target_object: Optional[str],
+) -> List[ObjectHoldingResult]:
+    flt = FocusTarget(color=target_color, label=target_object)
+    return [r for r in assessment.object_results if flt.matches(r.detection)]
+
+
+def _describe_results(results: Sequence[ObjectHoldingResult]) -> str:
+    counts: Dict[str, int] = {}
+    for r in results:
+        key = r.detection.display_name
+        counts[key] = counts.get(key, 0) + 1
+    return _format_object_list(counts)
+
+
+def _resolve_target_with_focus(
+    intent: ParsedIntent,
+    assessment: SceneAssessment,
+) -> Tuple[Optional[str], Optional[str]]:
+    if intent.target_object is None and intent.target_color is None and assessment.focus_target.is_active:
+        return assessment.focus_target.color, assessment.focus_target.label
+    return intent.target_color, intent.target_object
+
+
 def answer_intent(
     intent: ParsedIntent,
     assessment: Optional[SceneAssessment],
@@ -395,12 +630,44 @@ def answer_intent(
 
     if intent.kind == "help":
         return (
-            "You can ask: what is on screen, what objects can you see, "
-            "am I holding a pen, what am I holding, is my hand visible, or say quit."
+            "You can ask: what is on screen, focus on the red pen, show all, "
+            "am I holding the blue pen, what am I holding, what colors do you see, "
+            "is my hand visible, or say quit."
         )
 
     if intent.kind == "repeat":
         return last_answer or "I have not answered any question yet."
+
+    if intent.kind == "clear_focus":
+        return "Focus cleared. Showing all objects normally."
+
+    if intent.kind == "set_focus":
+        focus = FocusTarget(color=intent.target_color, label=intent.target_object)
+        if not focus.is_active:
+            return "Tell me which color or object to focus on, such as focus on the red pen."
+
+        if detector is not None and focus.label and focus.label not in detector.classes:
+            try:
+                added, _ = detector.add_class(focus.label)
+                if added:
+                    return f"Focusing on {focus.describe()}. I started scanning for {focus.label}. Please ask again in a moment."
+            except Exception:
+                pass
+
+        if assessment is None:
+            return f"Focusing on {focus.describe()}."
+
+        matches = _matching_results(assessment, focus.color, focus.label)
+        dimmed_count = len(assessment.detections) - len(matches)
+        held = [r for r in matches if r.status == STATUS_HELD]
+        if held:
+            suffix = f" ({dimmed_count} other dimmed)" if dimmed_count > 0 else ""
+            return f"Focusing on {focus.describe()}. I see {_describe_results(matches)}, and you are holding it{suffix}."
+        if matches:
+            note = "; other items are dimmed." if dimmed_count > 0 else "."
+            return f"Focusing on {focus.describe()}. I can see {_describe_results(matches)}{note}"
+        note = f" {dimmed_count} other {'item is' if dimmed_count == 1 else 'items are'} dimmed." if dimmed_count > 0 else ""
+        return f"Focusing on {focus.describe()}. None are visible right now.{note}"
 
     if assessment is None:
         return "The camera is still warming up. Please ask again in a moment."
@@ -416,27 +683,51 @@ def answer_intent(
             return f"Yes, I can see one hand{note}."
         return f"Yes, I can see {count} hands."
 
+    if intent.kind == "list_colors":
+        t_color, t_obj = _resolve_target_with_focus(intent, assessment)
+        if "holding" in intent.raw_text.lower() and t_obj is None:
+            if not assessment.held_objects:
+                return "You do not appear to be holding any object right now."
+            return f"You appear to be holding {_describe_results(assessment.held_objects)}."
+        if t_obj or t_color:
+            matches = _matching_results(assessment, t_color, t_obj)
+            if not matches:
+                return f"No, I cannot detect {_describe_target(t_color, t_obj, with_article=True)}."
+            return f"I can see {_describe_results(matches)}."
+        if not assessment.detections:
+            return "I cannot detect any objects right now."
+        counts = assessment.colored_counts or assessment.object_counts
+        return f"I can see {_format_object_list(counts)}."
+
     if intent.kind == "list_objects":
         if not assessment.detections:
             return "I cannot detect any objects right now."
-        return f"I can see {_format_object_list(assessment.object_counts)}."
+        if assessment.focus_target.is_active:
+            focused = assessment.focused_results
+            dimmed = assessment.dimmed_results
+            dim_note = f"{len(dimmed)} other dimmed {'item' if len(dimmed) == 1 else 'items'}"
+            if focused and dimmed:
+                return f"Focused on {assessment.focus_target.describe()}: I can see {_describe_results(focused)}, with {dim_note}."
+            if focused:
+                return f"Focused on {assessment.focus_target.describe()}: I can see {_describe_results(focused)}."
+            return f"Focused on {assessment.focus_target.describe()}: none visible right now ({dim_note} on screen)."
+        counts = assessment.colored_counts or assessment.object_counts
+        return f"I can see {_format_object_list(counts)}."
 
     if intent.kind == "what_holding":
         if not assessment.hand_detector_available:
             if assessment.detections:
+                counts = assessment.colored_counts or assessment.object_counts
                 return (
-                    f"I can see {_format_object_list(assessment.object_counts)}, "
+                    f"I can see {_format_object_list(counts)}, "
                     "but hand detection is unavailable so I cannot tell what you are holding."
                 )
             return "Hand detection is unavailable and I cannot detect any objects."
         if assessment.held_objects:
-            held_counts: Dict[str, int] = {}
-            for r in assessment.held_objects:
-                held_counts[r.detection.label] = held_counts.get(r.detection.label, 0) + 1
-            return f"You appear to be holding {_format_object_list(held_counts)}."
+            return f"You appear to be holding {_describe_results(assessment.held_objects)}."
         if assessment.uncertain_objects:
-            labels = sorted({r.detection.label for r in assessment.uncertain_objects})
-            joined = " or ".join(_article(l) for l in labels)
+            names = sorted({r.detection.display_name for r in assessment.uncertain_objects})
+            joined = " or ".join(_article(name) for name in names)
             return (
                 f"You might be holding {joined}, but your hand or the object is partially obscured, "
                 "so I cannot be certain."
@@ -446,65 +737,151 @@ def answer_intent(
         return "No, you do not appear to be holding any detected object."
 
     if intent.kind == "check_holding":
-        target = intent.target_object or "pen"
-        if detector is not None and target not in detector.classes:
+        if len(intent.extra_targets) >= 2:
+            if not assessment.hand_detector_available:
+                return "Hand detection is unavailable, so I cannot tell which object you are holding."
+            held_descs: List[str] = []
+            unknown_descs: List[str] = []
+            seen_not_held: List[str] = []
+            missing_descs: List[str] = []
+            for tc, to in intent.extra_targets:
+                if detector is not None and to and to not in detector.classes:
+                    try:
+                        detector.add_class(to)
+                    except Exception:
+                        pass
+                sub = _matching_results(assessment, tc, to)
+                label = _describe_target(tc, to, with_article=False)
+                if not sub:
+                    missing_descs.append(label)
+                elif any(r.status == STATUS_HELD for r in sub):
+                    held_descs.append(_article(label))
+                elif any(r.status == STATUS_UNCERTAIN for r in sub):
+                    unknown_descs.append(label)
+                else:
+                    seen_not_held.append(label)
+            if held_descs:
+                parts = [f"Yes, you are holding {', '.join(held_descs)}"]
+                if unknown_descs:
+                    parts.append(f"holding status for {', '.join(unknown_descs)} is uncertain")
+                return "; ".join(parts) + "."
+            if unknown_descs:
+                return f"I cannot be certain whether you are holding {', '.join(unknown_descs)}."
+            if seen_not_held:
+                return f"No, I see {', '.join(seen_not_held)}, but none appear to be held."
+            return f"No, I cannot detect any {' or '.join(missing_descs)}."
+
+        t_color, t_obj = _resolve_target_with_focus(intent, assessment)
+        if t_obj is None and t_color is None:
+            return answer_intent(ParsedIntent(kind="what_holding", raw_text=intent.raw_text), assessment, detector=detector, last_answer=last_answer)
+        if detector is not None and t_obj and t_obj not in detector.classes:
             try:
-                added, _ = detector.add_class(target)
+                added, _ = detector.add_class(t_obj)
                 if added:
-                    return f"I have started scanning for {_article(target)}. Please ask again in a moment."
+                    return f"I have started scanning for {_article(t_obj)}. Please ask again in a moment."
             except Exception:
                 pass
 
-        matches = [r for r in assessment.object_results if r.detection.label == target]
+        target_focus = FocusTarget(color=t_color, label=t_obj)
+        desc_plain = _describe_target(t_color, t_obj, with_article=False)
+        desc_article = _describe_target(t_color, t_obj, with_article=True)
+        matches = _matching_results(assessment, t_color, t_obj)
+
         if not matches:
-            return f"No, I cannot detect {_article(target)}."
+            if assessment.held_objects:
+                return f"No, I cannot detect {desc_article}. (You appear to be holding {_describe_results(assessment.held_objects)}.)"
+            return f"No, I cannot detect {desc_article}."
         if any(r.status == STATUS_HAND_UNAVAILABLE for r in matches):
             return (
-                f"I can see {_article(target)}, but hand detection is unavailable, "
+                f"I can see {desc_article}, but hand detection is unavailable, "
                 "so I cannot determine whether you are holding it."
             )
         if any(r.status == STATUS_HELD for r in matches):
-            return f"Yes, you are holding {_article(target)}."
+            return f"Yes, you are holding {desc_article}."
         if any(r.status == STATUS_UNCERTAIN for r in matches):
             return (
-                f"I can see {_article(target)} near your hand, but part of your hand or the {target} "
-                "is obscured, so I cannot be sure."
+                f"I can see {desc_article} near your hand, but part of your hand or the {desc_plain} "
+                "is obscured or grip evidence is unclear, so I cannot be sure."
             )
-        return f"I can see {_article(target)}, but it does not appear to be held."
+        other_held = [r for r in assessment.held_objects if not target_focus.matches(r.detection)]
+        if other_held:
+            return f"No, you are holding {_describe_results(other_held)}, while the {desc_plain} does not appear to be held."
+        return f"I can see {desc_article}, but it does not appear to be held."
 
     if intent.kind in {"check_presence", "check_count"}:
-        target = intent.target_object
-        if not target:
+        if len(intent.extra_targets) >= 2 and intent.expected_count is None:
+            found_parts: List[str] = []
+            missing_parts: List[str] = []
+            for tc, to in intent.extra_targets:
+                if detector is not None and to and to not in detector.classes:
+                    try:
+                        detector.add_class(to)
+                    except Exception:
+                        pass
+                sub = _matching_results(assessment, tc, to)
+                unit = _describe_target(tc, to, with_article=False)
+                if sub:
+                    found_parts.append(_plural(unit, len(sub)))
+                else:
+                    missing_parts.append(unit)
+            if found_parts and not missing_parts:
+                return f"Yes, I can see {' and '.join(found_parts)}."
+            if found_parts and missing_parts:
+                return f"I can see {' and '.join(found_parts)}, but I cannot detect any {' or '.join(missing_parts)}."
+            return f"No, I cannot detect any {' or '.join(missing_parts)}."
+
+        t_color, t_obj = _resolve_target_with_focus(intent, assessment)
+        if not t_obj and not t_color:
             if not assessment.detections:
                 return "I cannot detect any objects right now."
-            return f"I can see {_format_object_list(assessment.object_counts)}."
+            counts = assessment.colored_counts or assessment.object_counts
+            return f"I can see {_format_object_list(counts)}."
 
-        if detector is not None and target not in detector.classes:
+        if detector is not None and t_obj and t_obj not in detector.classes:
             try:
-                added, _ = detector.add_class(target)
+                added, _ = detector.add_class(t_obj)
                 if added:
-                    return f"I added {_article(target)} to the detector. Please ask again in a moment."
+                    return f"I added {_article(t_obj)} to the detector. Please ask again in a moment."
             except Exception:
                 pass
 
-        count = assessment.object_counts.get(target, 0)
+        matches = _matching_results(assessment, t_color, t_obj)
+        count = len(matches)
+        unit_label = _describe_target(t_color, t_obj, with_article=False)
+        if t_color and not t_obj:
+            unit_label = f"{t_color} object"
+        with_art = _describe_target(t_color, t_obj, with_article=True)
+
         if intent.kind == "check_count" and intent.expected_count is not None:
             if count == intent.expected_count:
-                return f"Yes, I can see {_plural(target, count)}."
+                return f"Yes, I can see {_plural(unit_label, count)}."
             if count == 0:
-                return f"No, I cannot detect any {target}."
-            return f"No, I can see {_plural(target, count)} instead of {intent.expected_count}."
+                return f"No, I cannot detect any {unit_label}."
+            return f"No, I can see {_plural(unit_label, count)} instead of {intent.expected_count}."
 
         if count == 0:
-            return f"No, I cannot detect {_article(target)}."
+            return f"No, I cannot detect {with_art}."
         if count == 1:
-            return f"Yes, I can see {_article(target)}."
-        return f"I can see {_plural(target, count)}."
+            return f"Yes, I can see {_describe_results(matches)}."
+        return f"I can see {_plural(unit_label, count)}."
 
     if intent.kind == "status":
         parts: List[str] = []
+        if assessment.focus_target.is_active:
+            parts.append(f"Focused on {assessment.focus_target.describe()}")
         if assessment.detections:
-            parts.append(f"I can see {_format_object_list(assessment.object_counts)}")
+            if assessment.focus_target.is_active:
+                focused = assessment.focused_results
+                dimmed = assessment.dimmed_results
+                if focused:
+                    parts.append(f"I can see {_describe_results(focused)}")
+                else:
+                    parts.append(f"no {assessment.focus_target.describe()} visible")
+                if dimmed:
+                    parts.append(f"{len(dimmed)} other dimmed")
+            else:
+                counts = assessment.colored_counts or assessment.object_counts
+                parts.append(f"I can see {_format_object_list(counts)}")
         else:
             parts.append("No objects detected")
 
@@ -516,16 +893,14 @@ def answer_intent(
             parts.append("no hands visible")
 
         if assessment.held_objects:
-            held_names = ", ".join(sorted({r.detection.label for r in assessment.held_objects}))
-            parts.append(f"holding {held_names}")
+            parts.append(f"holding {_describe_results(assessment.held_objects)}")
         elif assessment.uncertain_objects:
-            uncertain_names = ", ".join(sorted({r.detection.label for r in assessment.uncertain_objects}))
-            parts.append(f"uncertain holding for {uncertain_names}")
+            parts.append(f"uncertain holding for {_describe_results(assessment.uncertain_objects)}")
         return ". ".join(parts) + "."
 
     return (
         "Sorry, I did not understand that question. Try asking what is on screen, "
-        "whether you are holding a pen or another item, or if your hand is visible."
+        "focus on a color like focus on the red pen, or whether you are holding an item."
     )
 
 
@@ -543,6 +918,7 @@ class VoiceAssistant:
         ambient_adjust_s: float = 0.6,
         pause_threshold_s: float = 0.6,
         echo_guard_s: float = 0.45,
+        mic_device_index: Optional[int] = None,
         enable_gemini_fallback: bool = False,
         gemini_model: str = "gemini-2.5-flash",
     ) -> None:
@@ -554,6 +930,7 @@ class VoiceAssistant:
         self.ambient_adjust_s = ambient_adjust_s
         self.pause_threshold_s = pause_threshold_s
         self.echo_guard_s = echo_guard_s
+        self.mic_device_index = mic_device_index
         self.enable_gemini_fallback = enable_gemini_fallback
         self.gemini_model = gemini_model
 
@@ -618,7 +995,11 @@ class VoiceAssistant:
             # Keep ONE microphone stream open while listening so words are not
             # clipped every second by closing and reopening PyAudio.
             try:
-                microphone = sr.Microphone()
+                microphone = (
+                    sr.Microphone(device_index=self.mic_device_index)
+                    if self.mic_device_index is not None
+                    else sr.Microphone()
+                )
                 with microphone as source:
                     self.shared_state.set_voice_status("Calibrating mic...")
                     recognizer.adjust_for_ambient_noise(source, duration=self.ambient_adjust_s)
@@ -689,6 +1070,13 @@ class VoiceAssistant:
             gemini_fallback=self.enable_gemini_fallback,
             gemini_model=self.gemini_model,
         )
+        if intent.kind == "clear_focus":
+            self.shared_state.clear_focus()
+        elif intent.kind == "set_focus":
+            new_focus = FocusTarget(color=intent.target_color, label=intent.target_object)
+            if new_focus.is_active:
+                self.shared_state.set_focus(new_focus)
+
         assessment, _ = self.shared_state.get_assessment()
         prev_answer = self.shared_state.snapshot_ui().get("last_answer", "")
         answer = answer_intent(intent, assessment, detector=self.detector, last_answer=prev_answer)
@@ -698,7 +1086,7 @@ class VoiceAssistant:
 
         self.shared_state.record_exchange(transcript, answer)
         signature = assessment.state_fingerprint() if assessment is not None else None
-        force_speak = intent.kind in {"exit", "help", "repeat"}
+        force_speak = intent.kind in {"exit", "help", "repeat", "set_focus", "clear_focus", "list_colors"}
         spoken = self.speech_output.speak(
             answer,
             state_signature=signature,

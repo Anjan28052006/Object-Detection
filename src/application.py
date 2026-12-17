@@ -9,6 +9,7 @@ from typing import Any, List, Optional
 
 from config import AppConfig
 from .camera import CameraError, WebcamStream
+from .color_detector import annotate_detection_colors
 from .detector import DetectionStabilizer, DetectorError, ObjectDetector, draw_detections
 from .hand_detector import HandDetector, draw_hand_landmarks
 from .holding_logic import HoldingHysteresis, SceneAssessment, assess_scene
@@ -33,28 +34,43 @@ else:
 
 
 def build_detection_status_line(assessment: SceneAssessment) -> str:
-    """Create a concise HUD status banner summarizing visible and held objects."""
+    """Create a concise HUD status banner summarizing visible, focused, and held objects."""
     parts: List[str] = []
-    if assessment.pen_detected:
+    if assessment.focus_target.is_active:
+        parts.append(f"FOCUS: {assessment.focus_target.describe().upper()}")
+    elif assessment.pen_detected:
         parts.append("PEN DETECTED")
 
     total_objects = len(assessment.detections)
     if total_objects == 0:
         parts.append("No objects detected")
+    elif assessment.focus_target.is_active:
+        focused = assessment.focused_counts
+        dimmed_n = len(assessment.dimmed_results)
+        if focused:
+            summary = ", ".join(
+                f"{cnt} {name}" for name, cnt in sorted(focused.items(), key=lambda kv: (-kv[1], kv[0]))[:3]
+            )
+            parts.append(f"Matches: {summary}")
+        else:
+            parts.append("Matches: 0")
+        if dimmed_n:
+            parts.append(f"{dimmed_n} dimmed")
     else:
+        counts = assessment.colored_counts or assessment.object_counts
         summary = ", ".join(
-            f"{cnt} {name}" for name, cnt in sorted(assessment.object_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:4]
+            f"{cnt} {name}" for name, cnt in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:4]
         )
-        if len(assessment.object_counts) > 4:
+        if len(counts) > 4:
             summary += ", ..."
         parts.append(f"Objects ({total_objects}): {summary}")
 
     if assessment.held_objects:
-        held_names = ", ".join(sorted({r.detection.label for r in assessment.held_objects}))
+        held_names = ", ".join(sorted({r.detection.display_name for r in assessment.held_objects}))
         parts.append(f"HELD: {held_names}")
     elif assessment.uncertain_objects:
-        unc_names = ", ".join(sorted({r.detection.label for r in assessment.uncertain_objects}))
-        parts.append(f"UNCERTAIN: {unc_names}")
+        unc_names = ", ".join(sorted({r.detection.display_name for r in assessment.uncertain_objects}))
+        parts.append(f"UNKNOWN: {unc_names}")
 
     return " | ".join(parts)
 
@@ -70,13 +86,18 @@ def render_hud(
     if cv2 is None:
         return frame
 
+    # Allocate one output buffer for HUD rendering instead of chaining full-frame copies.
+    annotated = frame.copy()
     if assessment is not None:
         annotated = draw_detections(
-            frame=frame,
+            frame=annotated,
             detections=assessment.detections,
             status_tags=assessment.status_tags,
             box_color=config.box_color_bgr,
             uncertain_color=config.uncertain_box_color_bgr,
+            dimmed_color=config.dimmed_box_color_bgr,
+            focused_color=config.focused_box_color_bgr,
+            copy=False,
         )
         if assessment.hands:
             annotated = draw_hand_landmarks(
@@ -84,6 +105,7 @@ def render_hud(
                 hands=assessment.hands,
                 landmark_color=config.hand_landmark_color_bgr,
                 connection_color=config.hand_connection_color_bgr,
+                copy=False,
             )
         status_line = build_detection_status_line(assessment)
         if not assessment.hand_detector_available:
@@ -96,9 +118,11 @@ def render_hud(
         else:
             hand_line = "Hands: None visible"
             hand_color = (180, 180, 180)
-        banner_color = (0, 255, 0) if assessment.pen_detected else (235, 245, 255)
+        if assessment.focus_target.is_active:
+            banner_color = (0, 255, 140)
+        else:
+            banner_color = (0, 255, 0) if assessment.pen_detected else (235, 245, 255)
     else:
-        annotated = frame.copy()
         status_line = "Starting object & hand detection..."
         hand_line = "Hands: Initializing..."
         hand_color = (200, 200, 200)
@@ -106,13 +130,19 @@ def render_hud(
 
     h, w = annotated.shape[:2]
 
-    # Top semi-transparent dark panel for detection & voice state
-    panel_h = min(195, max(150, int(h * 0.28)))
-    overlay = annotated.copy()
-    cv2.rectangle(overlay, (0, 0), (w, panel_h), (20, 20, 24), -1)
-    cv2.addWeighted(overlay, 0.72, annotated, 0.28, 0, annotated)
+    # Top semi-transparent dark panel via ROI slice blend (avoids full-frame copy & blend).
+    panel_h = min(h, min(195, max(min(h, 150), int(h * 0.28))))
+    if panel_h > 0 and w > 0:
+        panel_roi = annotated[0:panel_h, 0:w]
+        if np is not None:
+            dark_panel = np.full_like(panel_roi, (20, 20, 24))
+        else:
+            dark_panel = panel_roi.copy()
+            dark_panel[:] = (20, 20, 24)
+        cv2.addWeighted(dark_panel, 0.72, panel_roi, 0.28, 0, dst=panel_roi)
 
     voice_line = f"Voice: {ui_snapshot.get('voice_status', 'Unknown')}"
+    focus_label = ui_snapshot.get("focus_text") or "All"
     last_q = ui_snapshot.get("last_question") or "-"
     last_a = ui_snapshot.get("last_answer") or "-"
 
@@ -132,10 +162,10 @@ def render_hud(
     )
     cv2.putText(
         annotated,
-        f"{hand_line}   |   {voice_line}   |   FPS: {fps:.1f}",
+        f"{hand_line}  |  {voice_line}  |  Focus: {focus_label}  |  FPS: {fps:.1f}",
         (16, 56),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.52,
+        0.50,
         hand_color,
         1,
         cv2.LINE_AA,
@@ -168,7 +198,7 @@ def render_hud(
     cv2.rectangle(annotated, (0, h - 32), (w, h), (20, 20, 24), -1)
     cv2.putText(
         annotated,
-        "Controls: [Q] Quit   [V] Toggle Voice   [S] Speak & Show Status",
+        "Controls: [Q] Quit   [V] Voice   [S] Status   [C] Clear Focus",
         (16, h - 10),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.52,
@@ -215,6 +245,10 @@ class ObjectDetectionApp:
             edge_margin_px=self.config.edge_occlusion_margin_px,
             task_model_path=self.config.hand_landmarker_task_path,
             task_model_url=self.config.hand_landmarker_model_url,
+            inference_max_width=self.config.hand_inference_max_width,
+            min_certain_confidence=self.config.hand_min_certain_confidence,
+            edge_margin_ratio=self.config.edge_occlusion_margin_ratio,
+            use_video_mode=self.config.hand_use_video_mode,
         )
         self.speech_output = SpeechOutput(
             rate=self.config.speech_rate,
@@ -231,6 +265,7 @@ class ObjectDetectionApp:
             ambient_adjust_s=self.config.voice_ambient_adjust_s,
             pause_threshold_s=self.config.voice_pause_threshold_s,
             echo_guard_s=self.config.voice_echo_guard_s,
+            mic_device_index=self.config.voice_mic_device_index,
             enable_gemini_fallback=self.config.enable_gemini_fallback,
             gemini_model=self.config.gemini_model,
         )
@@ -267,8 +302,15 @@ class ObjectDetectionApp:
                 print(f"[ERROR] Detection failed: {exc}")
                 raw_detections = []
 
-            detections = self.stabilizer.update(raw_detections)
+            colored_detections = annotate_detection_colors(
+                frame=frame,
+                detections=raw_detections,
+                enabled=self.config.enable_color_detection,
+                crop_margin_ratio=self.config.color_crop_margin_ratio,
+            )
+            detections = self.stabilizer.update(colored_detections)
             hands, hand_ok = self.hand_detector.detect(frame)
+            active_focus = self.shared_state.get_focus()
 
             assessment = assess_scene(
                 detections=detections,
@@ -281,6 +323,10 @@ class ObjectDetectionApp:
                 min_certain_confidence=self.config.min_certain_object_confidence,
                 edge_margin_px=self.config.edge_occlusion_margin_px,
                 max_frame_area_ratio=self.config.max_holdable_frame_area_ratio,
+                focus_target=active_focus,
+                holding_norm_threshold=self.config.holding_norm_threshold,
+                uncertain_norm_margin=self.config.uncertain_norm_margin,
+                edge_margin_ratio=self.config.edge_occlusion_margin_ratio,
             )
             assessment = self.hysteresis.stabilize(assessment)
             self.shared_state.update_assessment(assessment)
@@ -331,7 +377,7 @@ class ObjectDetectionApp:
 
         self.voice_assistant.start()
 
-        print("[INFO] Running! Press Q to quit, V to toggle voice, S for status.")
+        print("[INFO] Running! Press Q to quit, V to toggle voice, S for status, C to clear focus.")
         prev_t = time.monotonic()
         fps = 0.0
 
@@ -350,9 +396,8 @@ class ObjectDetectionApp:
                 prev_t = now
                 fps = (0.85 * fps + 0.15 * (1.0 / dt)) if fps > 0 else (1.0 / dt)
 
-                # Hand a copy of the latest frame to the background inference thread
-                # without ever blocking the live webcam display loop.
-                self._submit_frame(frame.copy())
+                # Pass the latest unmutated camera frame reference without redundant copies.
+                self._submit_frame(frame)
 
                 assessment, _ = self.shared_state.get_assessment()
                 ui_snap = self.shared_state.snapshot_ui()
@@ -381,6 +426,12 @@ class ObjectDetectionApp:
                         question="status_key",
                         force=True,
                     )
+                elif key in (ord("c"), ord("C")):
+                    self.shared_state.clear_focus()
+                    clear_text = "Focus cleared. Showing all objects normally."
+                    self.shared_state.record_exchange("Clear focus (C)", clear_text)
+                    print(f"[INFO] {clear_text}")
+                    self.speech_output.speak(clear_text, question="clear_focus_key", force=True)
 
                 # Stop gracefully if the user closed the window using the title-bar X button.
                 if cv2.getWindowProperty(self.config.window_name, cv2.WND_PROP_VISIBLE) < 1:

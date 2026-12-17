@@ -11,31 +11,79 @@ from src.application import ObjectDetectionApp
 
 
 def build_parser() -> argparse.ArgumentParser:
+    defaults = AppConfig()
     parser = argparse.ArgumentParser(
         description="Real-time webcam object & hand-holding detection with voice Q&A."
     )
     parser.add_argument(
         "--camera",
         type=int,
-        default=0,
-        help="OpenCV webcam index (default: 0).",
+        default=defaults.camera_index,
+        help=f"OpenCV webcam index (default: {defaults.camera_index}).",
+    )
+    parser.add_argument(
+        "--width",
+        type=int,
+        default=defaults.frame_width,
+        help=f"Requested webcam capture width in pixels (default: {defaults.frame_width}).",
+    )
+    parser.add_argument(
+        "--height",
+        type=int,
+        default=defaults.frame_height,
+        help=f"Requested webcam capture height in pixels (default: {defaults.frame_height}).",
+    )
+    parser.add_argument(
+        "--model",
+        type=str,
+        default=defaults.yolo_model_name,
+        help=f"YOLO-World model filename or path (default: {defaults.yolo_model_name}).",
+    )
+    parser.add_argument(
+        "--imgsz",
+        type=int,
+        default=defaults.yolo_image_size,
+        help=f"YOLO inference image size in pixels (default: {defaults.yolo_image_size}).",
     )
     parser.add_argument(
         "--conf",
         type=float,
-        default=0.25,
-        help="YOLO-World confidence threshold between 0.05 and 0.95 (default: 0.25).",
+        default=defaults.confidence_threshold,
+        help=f"YOLO-World confidence threshold between 0.05 and 0.95 (default: {defaults.confidence_threshold}).",
+    )
+    parser.add_argument(
+        "--hand-conf",
+        type=float,
+        default=defaults.min_hand_detection_confidence,
+        help=f"MediaPipe minimum hand detection confidence (default: {defaults.min_hand_detection_confidence}).",
     )
     parser.add_argument(
         "--hold-threshold",
         type=float,
-        default=55.0,
-        help="Max pixel distance between hand landmarks and object box to count as held (default: 55.0).",
+        default=defaults.holding_distance_threshold_px,
+        help=f"Holding proximity sensitivity scale around baseline {defaults.holding_distance_threshold_px} (default: {defaults.holding_distance_threshold_px}).",
+    )
+    parser.add_argument(
+        "--hold-norm",
+        type=float,
+        default=defaults.holding_norm_threshold,
+        help=f"Resolution-independent hand-span normalized holding threshold (default: {defaults.holding_norm_threshold}).",
+    )
+    parser.add_argument(
+        "--mic-index",
+        type=int,
+        default=defaults.voice_mic_device_index,
+        help="Optional microphone device index for SpeechRecognition (default: OS default).",
     )
     parser.add_argument(
         "--no-voice",
         action="store_true",
         help="Start with voice recognition muted (press V anytime to enable).",
+    )
+    parser.add_argument(
+        "--no-color",
+        action="store_true",
+        help="Disable per-object HSV color classification.",
     )
     parser.add_argument(
         "--classes",
@@ -57,15 +105,32 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not 0.05 <= args.conf <= 0.95:
         print("[ERROR] --conf must be between 0.05 and 0.95.", file=sys.stderr)
         return 2
-    if args.hold_threshold <= 0:
-        print("[ERROR] --hold-threshold must be a positive number of pixels.", file=sys.stderr)
+    if not 0.05 <= args.hand_conf <= 0.95:
+        print("[ERROR] --hand-conf must be between 0.05 and 0.95.", file=sys.stderr)
+        return 2
+    if args.width <= 0 or args.height <= 0:
+        print("[ERROR] --width and --height must be positive integers.", file=sys.stderr)
+        return 2
+    if args.imgsz < 160:
+        print("[ERROR] --imgsz must be at least 160.", file=sys.stderr)
+        return 2
+    if args.hold_threshold <= 0 or args.hold_norm <= 0:
+        print("[ERROR] --hold-threshold and --hold-norm must be positive numbers.", file=sys.stderr)
         return 2
 
     cfg = AppConfig(
         camera_index=args.camera,
+        frame_width=args.width,
+        frame_height=args.height,
+        yolo_model_name=args.model,
+        yolo_image_size=args.imgsz,
         confidence_threshold=args.conf,
+        min_hand_detection_confidence=args.hand_conf,
         holding_distance_threshold_px=args.hold_threshold,
+        holding_norm_threshold=args.hold_norm,
+        voice_mic_device_index=args.mic_index,
         voice_enabled_on_start=not args.no_voice,
+        enable_color_detection=not args.no_color,
         target_classes=tuple(args.classes) if args.classes else DEFAULT_TARGET_CLASSES,
         enable_gemini_fallback=args.gemini_fallback,
     )

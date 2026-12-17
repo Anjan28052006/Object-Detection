@@ -40,6 +40,8 @@ class WebcamStream:
         self.width = width
         self.height = height
         self.fps = fps
+        self.actual_width = width
+        self.actual_height = height
         self._capture = None
 
     @property
@@ -90,6 +92,11 @@ class WebcamStream:
         cap.set(cv2.CAP_PROP_FPS, float(self.fps))
         # Minimize driver buffering so detection always sees the newest frame.
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        actual_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        if actual_w > 0 and actual_h > 0:
+            self.actual_width = actual_w
+            self.actual_height = actual_h
         self._capture = cap
 
     def read_frame(self) -> Tuple[bool, Optional[Any]]:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 import threading
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -39,6 +39,13 @@ class Detection:
     label: str
     confidence: float
     bbox: Tuple[int, int, int, int]  # (x1, y1, x2, y2)
+    color: str = ""
+    color_confidence: float = 0.0
+
+    @property
+    def display_name(self) -> str:
+        """Human-friendly label prefixed with color when available."""
+        return f"{self.color} {self.label}" if self.color else self.label
 
     @property
     def center(self) -> Tuple[float, float]:
@@ -118,10 +125,19 @@ def extract_detections(
 
 
 def summarize_detections(detections: Sequence[Detection]) -> Dict[str, int]:
-    """Count detections per object label."""
+    """Count detections per base object label."""
     counts: Dict[str, int] = {}
     for det in detections:
         counts[det.label] = counts.get(det.label, 0) + 1
+    return counts
+
+
+def summarize_colored_detections(detections: Sequence[Detection]) -> Dict[str, int]:
+    """Count detections per color-qualified display name (e.g., 'red pen')."""
+    counts: Dict[str, int] = {}
+    for det in detections:
+        key = det.display_name
+        counts[key] = counts.get(key, 0) + 1
     return counts
 
 
@@ -148,10 +164,28 @@ class _TrackedObject:
     bbox: Tuple[float, float, float, float]
     hits: int = 1
     missed: int = 0
+    color_votes: Dict[str, float] = field(default_factory=dict)
+
+    def add_color_vote(self, color: str, confidence: float) -> None:
+        for key in list(self.color_votes.keys()):
+            self.color_votes[key] *= 0.72
+            if self.color_votes[key] < 0.05:
+                del self.color_votes[key]
+        if color:
+            weight = max(0.25, float(confidence))
+            self.color_votes[color] = self.color_votes.get(color, 0.0) + weight
+
+    @property
+    def best_color(self) -> Tuple[str, float]:
+        if not self.color_votes:
+            return "", 0.0
+        total = sum(self.color_votes.values())
+        best_name, best_weight = max(self.color_votes.items(), key=lambda kv: kv[1])
+        return best_name, (best_weight / total if total > 0 else 0.0)
 
 
 class DetectionStabilizer:
-    """Smooths bounding boxes and suppresses brief 1-frame flickers/dropouts."""
+    """Smooths bounding boxes, color tags, and suppresses brief 1-frame flickers."""
 
     def __init__(
         self,
@@ -176,14 +210,20 @@ class DetectionStabilizer:
         # Greedy matching by highest confidence detection to best matching same-label track.
         for det in detections:
             best_idx: Optional[int] = None
-            best_iou = self.iou_threshold
+            best_score = self.iou_threshold - 1e-6
             for t_idx, tr in enumerate(self._tracks):
                 if t_idx in matched_tracks or tr.label != det.label:
                     continue
                 tr_box = (int(round(tr.bbox[0])), int(round(tr.bbox[1])), int(round(tr.bbox[2])), int(round(tr.bbox[3])))
-                score = bbox_iou(det.bbox, tr_box)
-                if score >= best_iou:
-                    best_iou = score
+                iou = bbox_iou(det.bbox, tr_box)
+                if iou < self.iou_threshold:
+                    continue
+                # Slightly prefer tracks sharing the same color when similar boxes overlap.
+                tr_color, _ = tr.best_color
+                tie_boost = 0.05 if (det.color and tr_color == det.color) else 0.0
+                score = iou + tie_boost
+                if score > best_score:
+                    best_score = score
                     best_idx = t_idx
 
             if best_idx is not None:
@@ -197,6 +237,7 @@ class DetectionStabilizer:
                     a * det.bbox[3] + (1.0 - a) * tr.bbox[3],
                 )
                 tr.confidence = a * det.confidence + (1.0 - a) * tr.confidence
+                tr.add_color_vote(det.color, det.color_confidence)
                 tr.hits += 1
                 tr.missed = 0
             else:
@@ -207,13 +248,13 @@ class DetectionStabilizer:
                 tr.missed += 1
 
         for det in unmatched_dets:
-            self._tracks.append(
-                _TrackedObject(
-                    label=det.label,
-                    confidence=det.confidence,
-                    bbox=(float(det.bbox[0]), float(det.bbox[1]), float(det.bbox[2]), float(det.bbox[3])),
-                )
+            tr = _TrackedObject(
+                label=det.label,
+                confidence=det.confidence,
+                bbox=(float(det.bbox[0]), float(det.bbox[1]), float(det.bbox[2]), float(det.bbox[3])),
             )
+            tr.add_color_vote(det.color, det.color_confidence)
+            self._tracks.append(tr)
 
         self._tracks = [tr for tr in self._tracks if tr.missed <= self.max_missed_frames]
 
@@ -224,7 +265,16 @@ class DetectionStabilizer:
                 continue
             x1, y1, x2, y2 = (int(round(v)) for v in tr.bbox)
             if x2 > x1 and y2 > y1:
-                stabilized.append(Detection(label=tr.label, confidence=tr.confidence, bbox=(x1, y1, x2, y2)))
+                best_color, best_color_conf = tr.best_color
+                stabilized.append(
+                    Detection(
+                        label=tr.label,
+                        confidence=tr.confidence,
+                        bbox=(x1, y1, x2, y2),
+                        color=best_color,
+                        color_confidence=best_color_conf,
+                    )
+                )
 
         stabilized.sort(key=lambda d: d.confidence, reverse=True)
         return stabilized
@@ -239,33 +289,58 @@ def draw_detections(
     status_tags: Optional[Dict[int, str]] = None,
     box_color: Tuple[int, int, int] = (0, 255, 0),
     uncertain_color: Tuple[int, int, int] = (0, 200, 255),
+    dimmed_color: Tuple[int, int, int] = (115, 115, 115),
+    focused_color: Optional[Tuple[int, int, int]] = None,
+    copy: bool = True,
 ) -> Any:
-    """Draw bounding boxes, class labels, and confidence scores onto a BGR frame."""
+    """Draw bounding boxes, color-qualified labels, and confidence scores onto a BGR frame."""
     if cv2 is None:
         raise RuntimeError("OpenCV is required to draw detections.")
 
-    output = frame.copy()
+    output = frame.copy() if copy else frame
     status_tags = status_tags or {}
 
-    for idx, det in enumerate(detections):
+    # Draw dimmed background items first so focused/held targets always stand out on top.
+    draw_order = sorted(
+        enumerate(detections),
+        key=lambda item: 0 if status_tags.get(item[0], "") == "DIMMED" else 1,
+    )
+
+    for idx, det in draw_order:
         x1, y1, x2, y2 = det.bbox
         tag = status_tags.get(idx, "")
-        color = uncertain_color if tag == "UNCERTAIN" else box_color
-        thickness = 3 if tag == "HELD" else 2
+
+        if tag == "DIMMED":
+            color = dimmed_color
+            thickness = 1
+            font_scale = 0.44
+            text_color = (185, 185, 185)
+            badge_bg = (48, 48, 52)
+            caption = f"{det.display_name} {det.confidence:.2f}"
+        else:
+            if tag in {"UNCERTAIN", "UNKNOWN"}:
+                color = uncertain_color
+            elif tag == "FOCUSED" and focused_color is not None:
+                color = focused_color
+            else:
+                color = box_color
+            thickness = 3 if tag in {"HELD", "FOCUSED"} else 2
+            font_scale = 0.55
+            text_color = (0, 0, 0)
+            badge_bg = color
+            caption = f"{det.display_name} {det.confidence:.2f}"
+            if tag:
+                caption = f"{caption} [{tag}]"
 
         cv2.rectangle(output, (x1, y1), (x2, y2), color, thickness)
 
-        caption = f"{det.label} {det.confidence:.2f}"
-        if tag:
-            caption = f"{caption} [{tag}]"
-
-        (text_w, text_h), baseline = cv2.getTextSize(caption, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
+        (text_w, text_h), baseline = cv2.getTextSize(caption, cv2.FONT_HERSHEY_SIMPLEX, font_scale, thickness if tag != "DIMMED" else 1)
         label_y = max(text_h + 8, y1)
         cv2.rectangle(
             output,
             (x1, label_y - text_h - 8),
             (x1 + text_w + 8, label_y + baseline - 2),
-            color,
+            badge_bg,
             -1,
         )
         cv2.putText(
@@ -273,9 +348,9 @@ def draw_detections(
             caption,
             (x1 + 4, label_y - 4),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.55,
-            (0, 0, 0),
-            2,
+            font_scale,
+            text_color,
+            1 if tag == "DIMMED" else 2,
             cv2.LINE_AA,
         )
 
