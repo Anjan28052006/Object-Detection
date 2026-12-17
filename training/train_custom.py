@@ -40,6 +40,11 @@ def run_training(
     workers: Optional[int] = None,
     amp: Optional[bool] = None,
     patience: int = 12,
+    degrees: float = 35.0,
+    flipud: float = 0.25,
+    mosaic: float = 0.45,
+    erasing: float = 0.0,
+    multi_scale: float = 0.0,
     project_dir: Path = BASE_DIR / "runs" / "detect",
     run_name: str = "everyday_custom",
     export_path: Path = MODELS_DIR / "everyday_custom_best.pt",
@@ -64,7 +69,8 @@ def run_training(
     print(f"[TRAIN] Device: {dev_info.device} ({dev_info.backend}: {dev_info.name}{vram_note})")
     print(
         f"[TRAIN] Profile: base={base_model}, epochs={epochs}, batch={profile.batch}, "
-        f"imgsz={profile.imgsz}, workers={profile.workers}, amp={profile.amp}"
+        f"imgsz={profile.imgsz}, workers={profile.workers}, amp={profile.amp}, "
+        f"erasing={erasing}, mosaic={mosaic}, flipud={flipud}, degrees={degrees}"
     )
 
     model = YOLO(base_model)
@@ -82,15 +88,18 @@ def run_training(
             project=str(project_dir),
             name=run_name,
             exist_ok=True,
-            # Geometric & color robustness for horizontal pens and varying room lighting
-            degrees=18.0,
+            # Thin-object-safe augmentation: preserve narrow pen/pencil/marker cores cleanly.
+            degrees=degrees,
+            flipud=flipud,
             fliplr=0.5,
-            scale=0.5,
+            scale=0.6,
             hsv_h=0.015,
-            hsv_s=0.5,
+            hsv_s=0.4,
             hsv_v=0.4,
-            mosaic=0.8,
-            close_mosaic=min(8, max(2, epochs // 5)),
+            mosaic=mosaic,
+            erasing=erasing,
+            multi_scale=multi_scale,
+            close_mosaic=min(10, max(3, epochs // 4)),
             verbose=True,
         )
     finally:
@@ -131,7 +140,8 @@ def run_training(
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Hardware-portable YOLO custom training script.")
-    parser.add_argument("--data", type=Path, default=BASE_DIR / "datasets" / "everyday_objects" / "data.yaml")
+    parser.add_argument("--preset", type=str, choices=("everyday", "writing_tools"), default="everyday")
+    parser.add_argument("--data", type=Path, default=None)
     parser.add_argument("--model", type=str, default="yolov8s.pt", help="Pretrained base YOLO checkpoint.")
     parser.add_argument("--epochs", type=int, default=35)
     parser.add_argument("--device", type=str, default="auto", help="auto | cpu | cuda:0 | mps | xpu")
@@ -139,7 +149,13 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--imgsz", type=int, default=None, help="Override auto image size.")
     parser.add_argument("--workers", type=int, default=None, help="Override DataLoader worker count.")
     parser.add_argument("--patience", type=int, default=12)
-    parser.add_argument("--export", type=Path, default=MODELS_DIR / "everyday_custom_best.pt")
+    parser.add_argument("--degrees", type=float, default=35.0)
+    parser.add_argument("--flipud", type=float, default=0.25)
+    parser.add_argument("--mosaic", type=float, default=0.45)
+    parser.add_argument("--erasing", type=float, default=0.0)
+    parser.add_argument("--multi-scale", type=float, default=0.0)
+    parser.add_argument("--run-name", type=str, default=None, help="Training run subfolder under runs/detect.")
+    parser.add_argument("--export", type=Path, default=None)
 
     amp_group = parser.add_mutually_exclusive_group()
     amp_group.add_argument("--amp", dest="amp", action="store_true", help="Force mixed precision (AMP).")
@@ -150,8 +166,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
+    default_ds = "writing_tools" if args.preset == "writing_tools" else "everyday_objects"
+    default_run = "writing_tools_custom" if args.preset == "writing_tools" else "everyday_custom"
+    default_export = "writing_tools_best.pt" if args.preset == "writing_tools" else "everyday_custom_best.pt"
     run_training(
-        data_yaml=args.data,
+        data_yaml=args.data or (BASE_DIR / "datasets" / default_ds / "data.yaml"),
         base_model=args.model,
         epochs=args.epochs,
         device=args.device,
@@ -160,7 +179,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         workers=args.workers,
         amp=args.amp,
         patience=args.patience,
-        export_path=args.export,
+        degrees=args.degrees,
+        flipud=args.flipud,
+        mosaic=args.mosaic,
+        erasing=args.erasing,
+        multi_scale=args.multi_scale,
+        run_name=args.run_name or default_run,
+        export_path=args.export or (MODELS_DIR / default_export),
     )
     return 0
 
