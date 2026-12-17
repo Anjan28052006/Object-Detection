@@ -11,131 +11,67 @@ BASE_DIR = Path(__file__).resolve().parent
 MODELS_DIR = BASE_DIR / "models"
 
 
-# Broad everyday vocabulary for YOLO-World open-vocabulary object detection.
-# Combines common household/office items with handheld objects (including "pen")
-# so the system detects all everyday objects rather than only a single class.
+# Crisp, non-competing everyday vocabulary for fast & accurate YOLO-World detection.
+# Keeping classes distinct avoids label flickering (e.g. pen vs knife/pencil/synonym spam);
+# any missing item can still be added on demand via voice or --classes.
 DEFAULT_TARGET_CLASSES: Tuple[str, ...] = (
-    # Pens, writing & desk objects (strong CLIP prompts for pens; no stick-like distractors)
+    # Pens & desk objects
     "pen",
-    "ballpoint pen",
-    "ink pen",
-    "fountain pen",
-    "writing pen",
-    "gel pen",
-    "plastic pen",
     "pencil",
-    "mechanical pencil",
     "marker",
     "highlighter",
     "notebook",
     "book",
     "paper",
-    "folder",
     "scissors",
     "stapler",
-    "tape",
     "eraser",
     "calculator",
-    # Watches, eyewear & personal carry
+    # Personal carry & eyewear
     "watch",
-    "wristwatch",
-    "smartwatch",
-    "analog watch",
-    "digital watch",
     "glasses",
-    "eyeglasses",
-    "sunglasses",
-    "ring",
-    "bracelet",
-    "necklace",
-    "key",
     "keys",
-    "house key",
-    "car key",
-    "metal key",
-    "set of keys",
-    "keychain",
     "wallet",
-    "purse",
     "card",
-    "id card",
-    "credit card",
     "coin",
-    # Electronics, cables & gadgets
+    # Electronics & accessories
     "cell phone",
-    "smartphone",
     "tablet",
-    "ipad",
     "laptop",
     "computer mouse",
     "keyboard",
     "monitor",
     "tv",
     "remote",
-    "remote control",
-    "game controller",
     "headphones",
     "earbuds",
-    "earphones",
-    "airpods",
     "speaker",
-    "microphone",
     "charger",
-    "power bank",
-    "adapter",
     "cable",
     "usb drive",
-    "hard drive",
-    "battery",
     "camera",
-    "webcam",
     "flashlight",
-    "desk lamp",
-    # Kitchen, drinkware & food
+    # Drinkware & everyday items
     "bottle",
-    "water bottle",
-    "thermos",
     "cup",
     "mug",
-    "coffee mug",
-    "glass",
-    "can",
-    "soda can",
-    "jar",
     "bowl",
     "plate",
     "spoon",
-    "fork",
-    "knife",
-    "kettle",
     "apple",
     "banana",
     "orange",
-    "sandwich",
-    "snack",
-    # Everyday household & bags (no clothing or pen-lookalike stick clutter)
-    "umbrella",
+    # Bags & furniture / scene context
     "backpack",
     "handbag",
-    "tote bag",
     "suitcase",
-    "box",
-    "tissue box",
-    "mirror",
-    "fan",
+    "umbrella",
     "clock",
-    "alarm clock",
     "vase",
     "potted plant",
-    "teddy bear",
-    "sports ball",
-    "guitar",
-    # Scene furniture & context (marked non-holdable)
     "chair",
     "couch",
-    "sofa",
     "desk",
-    "table",
     "dining table",
     "bed",
     "person",
@@ -198,10 +134,17 @@ DETECTION_LABEL_ALIASES: dict[str, str] = {
     "alarm clock": "clock",
 }
 
+# Groups of visually similar items where only the highest-scoring box at the same
+# location should be kept (prevents one pen showing stacked pen + marker + pencil boxes).
+OVERLAP_CONFLICT_GROUPS: Tuple[frozenset[str], ...] = (
+    frozenset({"pen", "pencil", "marker", "highlighter"}),
+)
+
 # 3-tier confidence thresholds:
-# - Small/thin handheld items (pen, keys, watch, etc.) use the base floor (0.08)
-# - Normal everyday objects (bottle, cup, cell phone, etc.) require >= 0.18
-# - Large scene/furniture classes require >= 0.28 so the HUD stays clean.
+# - Small/thin handheld items (pen, keys, watch, etc.) use the base floor (0.14)
+# - Normal everyday objects (bottle, cup, mug, etc.) require >= 0.22
+# - Furniture & high false-positive webcam classes (cell phone, glasses, remote, etc.)
+#   require >= 0.34 so blurry indoor objects/hands don't hallucinate as gray/white phones.
 SMALL_HANDHELD_CLASSES: frozenset[str] = frozenset(
     {
         "pen",
@@ -209,22 +152,18 @@ SMALL_HANDHELD_CLASSES: frozenset[str] = frozenset(
         "marker",
         "highlighter",
         "watch",
-        "glasses",
-        "ring",
-        "bracelet",
-        "necklace",
         "keys",
-        "card",
         "coin",
         "earbuds",
         "usb drive",
+        "spoon",
     }
 )
-NORMAL_OBJECT_MIN_SCORE: float = 0.18
+NORMAL_OBJECT_MIN_SCORE: float = 0.22
 HIGH_CONFIDENCE_CLASSES: frozenset[str] = NON_HOLDABLE_CLASSES | frozenset(
-    {"laptop", "keyboard", "fan", "mirror"}
+    {"laptop", "keyboard", "cell phone", "remote", "glasses", "card", "wallet", "book"}
 )
-HIGH_CONFIDENCE_MIN_SCORE: float = 0.28
+HIGH_CONFIDENCE_MIN_SCORE: float = 0.34
 
 
 # Friendly spoken-word aliases normalized to our active vocabulary labels.
@@ -314,24 +253,26 @@ COLOR_SKIP_CLASSES: frozenset[str] = frozenset({"person"})
 class AppConfig:
     """Central runtime configuration for camera, models, holding logic, and voice."""
 
-    # Webcam settings (640x480 reduces commit memory pressure and matches YOLO 640px 1:1)
+    # Webcam settings (1280x720 MJPG gives sharp detail on horizontal/thin pens)
     camera_index: int = 0
-    frame_width: int = 640
-    frame_height: int = 480
+    frame_width: int = 1280
+    frame_height: int = 720
     camera_fps: int = 30
     window_name: str = "Real-Time Voice-Controlled Object Detection"
+    fullscreen: bool = False
 
-    # YOLO-World detector settings
+    # YOLO-World detector settings (yolov8m @ 640 with 55 classes is ~189ms/frame
+    # and eliminates yolov8s false-positive cell phone / glasses hallucinations)
     yolo_model_name: str = "yolov8m-worldv2.pt"
-    confidence_threshold: float = 0.08
+    confidence_threshold: float = 0.14
     yolo_image_size: int = 640
     target_classes: Tuple[str, ...] = field(default_factory=lambda: DEFAULT_TARGET_CLASSES)
 
-    # Temporal stabilization settings (prevents flickering boxes & holding status)
+    # Temporal stabilization settings (prevents flickering boxes & 1-frame spikes)
     stabilizer_iou_threshold: float = 0.20
     stabilizer_max_missed_frames: int = 4
     stabilizer_min_confirm_frames: int = 2
-    stabilizer_immediate_confidence: float = 0.18
+    stabilizer_immediate_confidence: float = 0.40
     stabilizer_bbox_alpha: float = 0.55
     holding_grace_frames: int = 2
 
@@ -353,7 +294,7 @@ class AppConfig:
     uncertain_norm_margin: float = 0.25
     holding_distance_threshold_px: float = 55.0
     uncertain_distance_margin_px: float = 20.0
-    min_certain_object_confidence: float = 0.16
+    min_certain_object_confidence: float = 0.20
     edge_occlusion_margin_px: int = 8
     edge_occlusion_margin_ratio: float = 0.012
     max_holdable_frame_area_ratio: float = 0.45

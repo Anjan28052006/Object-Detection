@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import platform
+import time
 from typing import Any, Optional, Tuple
 
 try:
@@ -64,18 +65,46 @@ class WebcamStream:
         if self.is_open:
             return
 
-        # On Windows, try DirectShow first for faster startup and fewer MSMF hangs,
-        # then fall back to the default backend if DirectShow cannot open it.
-        backends = [cv2.CAP_DSHOW, cv2.CAP_ANY] if platform.system() == "Windows" else [cv2.CAP_ANY]
+        # On Windows, prefer Media Foundation (CAP_MSMF) first because it typically delivers
+        # full 15-30 FPS HD streams with better auto-exposure, falling back to CAP_DSHOW
+        # if MSMF fails to deliver frames cleanly on this driver.
+        backends = (
+            [cv2.CAP_MSMF, cv2.CAP_DSHOW, cv2.CAP_ANY]
+            if platform.system() == "Windows"
+            else [cv2.CAP_ANY]
+        )
 
         cap = None
+        last_shape: Tuple[int, int] = (self.height, self.width)
         for backend in backends:
             candidate = cv2.VideoCapture(self.camera_index, backend)
             if candidate is not None and candidate.isOpened():
-                # Verify that a real frame can be read (detects camera permission blocks).
-                ok, test_frame = candidate.read()
+                # Configure resolution before initial read so capture does not stay locked
+                # on 640x480 defaults. Do not force MJPG after width/height on DSHOW, as
+                # some Windows camera drivers emit all-zero black frames in that mode.
+                candidate.set(cv2.CAP_PROP_FRAME_WIDTH, float(self.width))
+                candidate.set(cv2.CAP_PROP_FRAME_HEIGHT, float(self.height))
+                candidate.set(cv2.CAP_PROP_FPS, float(self.fps))
+                candidate.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+                ok = False
+                test_frame = None
+                for _ in range(10):
+                    ok, frame_candidate = candidate.read()
+                    if (
+                        ok
+                        and frame_candidate is not None
+                        and frame_candidate.size > 0
+                        and int(frame_candidate.max()) > 0
+                    ):
+                        test_frame = frame_candidate
+                        break
+                    ok = False
+                    time.sleep(0.05)
+
                 if ok and test_frame is not None and test_frame.size > 0:
                     cap = candidate
+                    last_shape = test_frame.shape[:2]
                     break
             if candidate is not None:
                 candidate.release()
@@ -87,13 +116,8 @@ class WebcamStream:
                 "and that camera permissions are enabled in OS Privacy Settings."
             )
 
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, float(self.width))
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, float(self.height))
-        cap.set(cv2.CAP_PROP_FPS, float(self.fps))
-        # Minimize driver buffering so detection always sees the newest frame.
-        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
-        actual_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0) or int(last_shape[1])
+        actual_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0) or int(last_shape[0])
         if actual_w > 0 and actual_h > 0:
             self.actual_width = actual_w
             self.actual_height = actual_h

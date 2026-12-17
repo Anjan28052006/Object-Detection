@@ -73,6 +73,9 @@ def test_required_and_compound_voice_intents() -> None:
         "Focus on the red pen": ("set_focus", "pen", "red", None, ()),
         "Focus on dark blue cell phone": ("set_focus", "cell phone", "blue", None, ()),
         "Clear focus": ("clear_focus", None, None, None, ()),
+        "Remove focus": ("clear_focus", None, None, None, ()),
+        "Turn off focus": ("clear_focus", None, None, None, ()),
+        "Normal mode": ("clear_focus", None, None, None, ()),
         "Is there an orange?": ("check_presence", "orange", None, None, ()),
         "Is there an orange pen?": ("check_presence", "pen", "orange", None, ()),
         "Is there a red pen and a blue pen?": (

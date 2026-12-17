@@ -22,6 +22,7 @@ def test_cli_parses_all_practical_options() -> None:
             "--mic-index", "2",
             "--no-voice",
             "--no-color",
+            "--fullscreen",
             "--classes", "pen", "cup",
         ]
     )
@@ -36,6 +37,7 @@ def test_cli_parses_all_practical_options() -> None:
     assert args.mic_index == 2
     assert args.no_voice is True
     assert args.no_color is True
+    assert args.fullscreen is True
     assert args.classes == ["pen", "cup"]
 
 

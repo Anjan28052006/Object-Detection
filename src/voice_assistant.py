@@ -367,10 +367,12 @@ def parse_intent(
     if re.search(r"\b(repeat|say that again|say again|what did you say)\b", low):
         return ParsedIntent(kind="repeat", raw_text=raw)
 
-    # 3. Clear focus (checked before list_objects because "show all objects" overlaps)
+    # 3. Clear / remove focus (checked before list_objects because "show all objects" overlaps)
     if re.search(
-        r"\b(?:clear focus|reset focus|stop focusing|unfocus|exit focus|cancel focus|no focus|"
-        r"show all(?:\s+(?:colors?|objects?|items?|things?|everything))?|show everything)\b",
+        r"\b(?:clear\s+(?:the\s+)?focus|remove\s+(?:the\s+)?focus|reset\s+(?:the\s+)?focus|"
+        r"turn\s+off\s+(?:the\s+)?focus|disable\s+(?:the\s+)?focus|stop\s+focusing|"
+        r"unfocus|exit\s+focus|cancel\s+focus|no\s+focus|normal\s+mode|"
+        r"show\s+all(?:\s+(?:colors?|objects?|items?|things?|everything))?|show\s+everything)\b",
         low,
     ):
         return ParsedIntent(kind="clear_focus", raw_text=raw)

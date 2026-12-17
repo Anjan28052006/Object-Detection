@@ -16,6 +16,8 @@ __pycache__/
 *.task
 models/
 weights/
+datasets/
+runs/
 
 # IDE and OS files
 .vscode/

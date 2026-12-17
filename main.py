@@ -86,6 +86,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable per-object HSV color classification.",
     )
     parser.add_argument(
+        "--fullscreen",
+        action="store_true",
+        help="Start directly in full-screen display mode (press F anytime to toggle).",
+    )
+    parser.add_argument(
         "--classes",
         nargs="+",
         default=None,
@@ -131,6 +136,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         voice_mic_device_index=args.mic_index,
         voice_enabled_on_start=not args.no_voice,
         enable_color_detection=not args.no_color,
+        fullscreen=args.fullscreen,
         target_classes=tuple(args.classes) if args.classes else DEFAULT_TARGET_CLASSES,
         enable_gemini_fallback=args.gemini_fallback,
     )

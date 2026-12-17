@@ -5,7 +5,7 @@ from __future__ import annotations
 import textwrap
 import threading
 import time
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Tuple
 
 from config import AppConfig
 from .camera import CameraError, WebcamStream
@@ -75,6 +75,13 @@ def build_detection_status_line(assessment: SceneAssessment) -> str:
     return " | ".join(parts)
 
 
+def clear_focus_button_rect(frame_width: int) -> Tuple[int, int, int, int]:
+    """Return `(x1, y1, x2, y2)` for the HUD clickable 'Remove Focus' button."""
+    x2 = max(180, frame_width - 14)
+    x1 = max(16, x2 - 166)
+    return (x1, 8, x2, 36)
+
+
 def render_hud(
     frame: Any,
     assessment: Optional[SceneAssessment],
@@ -131,7 +138,7 @@ def render_hud(
     h, w = annotated.shape[:2]
 
     # Top semi-transparent dark panel via ROI slice blend (avoids full-frame copy & blend).
-    panel_h = min(h, min(195, max(min(h, 150), int(h * 0.28))))
+    panel_h = min(h, min(176, max(min(h, 142), int(h * 0.24))))
     if panel_h > 0 and w > 0:
         panel_roi = annotated[0:panel_h, 0:w]
         if np is not None:
@@ -146,26 +153,44 @@ def render_hud(
     last_q = ui_snapshot.get("last_question") or "-"
     last_a = ui_snapshot.get("last_answer") or "-"
 
+    has_focus = bool(ui_snapshot.get("focus_text"))
+    title_max_chars = max(36, (w - (210 if has_focus else 40)) // 10)
     max_chars = max(52, (w - 40) // 10)
     q_lines = textwrap.wrap(f"Last Q: {last_q}", width=max_chars)[:1] or ["Last Q: -"]
     a_lines = textwrap.wrap(f"Last A: {last_a}", width=max_chars)[:2] or ["Last A: -"]
 
     cv2.putText(
         annotated,
-        status_line[:max_chars],
+        status_line[:title_max_chars],
         (16, 28),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.62,
+        0.58,
         banner_color,
         2,
         cv2.LINE_AA,
     )
+    if has_focus:
+        bx1, by1, bx2, by2 = clear_focus_button_rect(w)
+        cv2.rectangle(annotated, (bx1, by1), (bx2, by2), (45, 55, 195), -1)
+        cv2.rectangle(annotated, (bx1, by1), (bx2, by2), (120, 140, 255), 1)
+        cv2.putText(
+            annotated,
+            "[X] Remove Focus",
+            (bx1 + 10, by1 + 20),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.48,
+            (255, 255, 255),
+            1,
+            cv2.LINE_AA,
+        )
+
+    line2 = f"{hand_line}  |  {voice_line}  |  Focus: {focus_label}  |  FPS: {fps:.1f}"
     cv2.putText(
         annotated,
-        f"{hand_line}  |  {voice_line}  |  Focus: {focus_label}  |  FPS: {fps:.1f}",
-        (16, 56),
+        line2[: max_chars + 16],
+        (16, 54),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.50,
+        0.48,
         hand_color,
         1,
         cv2.LINE_AA,
@@ -173,35 +198,35 @@ def render_hud(
     cv2.putText(
         annotated,
         q_lines[0],
-        (16, 86),
+        (16, 82),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.52,
+        0.50,
         (210, 235, 255),
         1,
         cv2.LINE_AA,
     )
-    y_cursor = 114
+    y_cursor = 108
     for line in a_lines:
         cv2.putText(
             annotated,
             line,
             (16, y_cursor),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.52,
+            0.50,
             (150, 255, 180),
             1,
             cv2.LINE_AA,
         )
-        y_cursor += 24
+        y_cursor += 22
 
     # Bottom controls legend bar
     cv2.rectangle(annotated, (0, h - 32), (w, h), (20, 20, 24), -1)
     cv2.putText(
         annotated,
-        "Controls: [Q] Quit   [V] Voice   [S] Status   [C] Clear Focus",
+        "Controls: [Q] Quit   [V] Voice   [S] Status   [C/Esc] Remove Focus   [F] Fullscreen",
         (16, h - 10),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.52,
+        0.48,
         (220, 220, 220),
         1,
         cv2.LINE_AA,
@@ -270,12 +295,38 @@ class ObjectDetectionApp:
             gemini_model=self.config.gemini_model,
         )
 
-        # Async inference synchronization
+        # Async inference synchronization & display window mode
         self._frame_lock = threading.Lock()
         self._latest_frame: Optional[Any] = None
         self._new_frame_event = threading.Event()
         self._infer_stop_event = threading.Event()
         self._infer_thread: Optional[threading.Thread] = None
+        self._fullscreen: bool = self.config.fullscreen
+        self._clear_focus_requested = threading.Event()
+
+    def _apply_window_mode(self) -> None:
+        if cv2 is None:
+            return
+        mode = cv2.WINDOW_FULLSCREEN if self._fullscreen else cv2.WINDOW_NORMAL
+        cv2.setWindowProperty(self.config.window_name, cv2.WND_PROP_FULLSCREEN, mode)
+        if not self._fullscreen:
+            cv2.resizeWindow(self.config.window_name, self.camera.actual_width, self.camera.actual_height)
+
+    def _clear_focus_action(self, source_label: str) -> None:
+        self.shared_state.clear_focus()
+        clear_text = "Focus cleared. Showing all objects normally."
+        self.shared_state.record_exchange(source_label, clear_text)
+        print(f"[INFO] {clear_text}")
+        self.speech_output.speak(clear_text, question="clear_focus_action", force=True)
+
+    def _on_mouse(self, event: int, x: int, y: int, _flags: int, _userdata: Any) -> None:
+        if cv2 is None or event != cv2.EVENT_LBUTTONDOWN:
+            return
+        if not self.shared_state.get_focus().is_active:
+            return
+        bx1, by1, bx2, by2 = clear_focus_button_rect(self.camera.actual_width)
+        if bx1 <= x <= bx2 and by1 <= y <= by2:
+            self._clear_focus_requested.set()
 
     def _submit_frame(self, frame: Any) -> None:
         with self._frame_lock:
@@ -357,6 +408,7 @@ class ObjectDetectionApp:
         print("[INFO] Opening webcam...")
         try:
             self.camera.open()
+            print(f"[INFO] Webcam ready at {self.camera.actual_width}x{self.camera.actual_height}.")
         except CameraError as exc:
             print(f"[ERROR] {exc}")
             self.hand_detector.close()
@@ -377,7 +429,14 @@ class ObjectDetectionApp:
 
         self.voice_assistant.start()
 
-        print("[INFO] Running! Press Q to quit, V to toggle voice, S for status, C to clear focus.")
+        cv2.namedWindow(self.config.window_name, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
+        self._apply_window_mode()
+        cv2.setMouseCallback(self.config.window_name, self._on_mouse)
+
+        print(
+            "[INFO] Running! Press Q to quit, V to toggle voice, S for status, "
+            "C/Esc to remove focus, F for fullscreen."
+        )
         prev_t = time.monotonic()
         fps = 0.0
 
@@ -410,6 +469,10 @@ class ObjectDetectionApp:
                 )
                 cv2.imshow(self.config.window_name, display_frame)
 
+                if self._clear_focus_requested.is_set():
+                    self._clear_focus_requested.clear()
+                    self._clear_focus_action("Remove focus (Click)")
+
                 key = cv2.waitKey(15) & 0xFF
                 if key in (ord("q"), ord("Q")):
                     break
@@ -427,11 +490,13 @@ class ObjectDetectionApp:
                         force=True,
                     )
                 elif key in (ord("c"), ord("C")):
-                    self.shared_state.clear_focus()
-                    clear_text = "Focus cleared. Showing all objects normally."
-                    self.shared_state.record_exchange("Clear focus (C)", clear_text)
-                    print(f"[INFO] {clear_text}")
-                    self.speech_output.speak(clear_text, question="clear_focus_key", force=True)
+                    self._clear_focus_action("Remove focus (C)")
+                elif key == 27 and self.shared_state.get_focus().is_active:
+                    self._clear_focus_action("Remove focus (Esc)")
+                elif key in (ord("f"), ord("F")):
+                    self._fullscreen = not self._fullscreen
+                    self._apply_window_mode()
+                    print(f"[INFO] Display mode: {'Fullscreen' if self._fullscreen else 'Windowed'}.")
 
                 # Stop gracefully if the user closed the window using the title-bar X button.
                 if cv2.getWindowProperty(self.config.window_name, cv2.WND_PROP_VISIBLE) < 1:

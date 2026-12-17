@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 import gc
 from pathlib import Path
 import threading
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Sequence, Tuple
 
 from config import (
     BASE_DIR,
@@ -14,6 +14,7 @@ from config import (
     HIGH_CONFIDENCE_CLASSES,
     HIGH_CONFIDENCE_MIN_SCORE,
     NORMAL_OBJECT_MIN_SCORE,
+    OVERLAP_CONFLICT_GROUPS,
     SMALL_HANDHELD_CLASSES,
 )
 
@@ -85,16 +86,27 @@ def normalize_class_list(classes: Sequence[str]) -> List[str]:
     return cleaned
 
 
+def _same_conflict_group(
+    label_a: str,
+    label_b: str,
+    conflict_groups: Sequence[FrozenSet[str]],
+) -> bool:
+    if label_a == label_b:
+        return True
+    return any(label_a in grp and label_b in grp for grp in conflict_groups)
+
+
 def extract_detections(
     results: Sequence,
     class_names: Sequence[str],
     confidence_threshold: float = 0.25,
     label_aliases: Optional[Dict[str, str]] = None,
     same_label_nms_iou: float = 0.50,
-    high_conf_classes: Optional[Sequence[str] | frozenset[str]] = None,
+    high_conf_classes: Optional[Sequence[str] | FrozenSet[str]] = None,
     high_conf_min_score: float = 0.28,
-    small_classes: Optional[Sequence[str] | frozenset[str]] = None,
+    small_classes: Optional[Sequence[str] | FrozenSet[str]] = None,
     normal_min_score: float = 0.18,
+    conflict_groups: Sequence[FrozenSet[str]] = OVERLAP_CONFLICT_GROUPS,
 ) -> List[Detection]:
     """Convert Ultralytics prediction output into structured Detection objects.
 
@@ -145,12 +157,13 @@ def extract_detections(
         detections.append(Detection(label=label, confidence=conf, bbox=(x1, y1, x2, y2)))
 
     detections.sort(key=lambda d: d.confidence, reverse=True)
-    if label_aliases and len(detections) > 1:
-        # Collapse duplicate detections produced by synonym prompts (e.g. "pen" + "ballpoint pen").
+    if (label_aliases or conflict_groups) and len(detections) > 1:
+        # Collapse duplicate detections from synonym prompts or same-box stick lookalikes.
         deduped: List[Detection] = []
         for det in detections:
             if any(
-                kept.label == det.label and bbox_iou(kept.bbox, det.bbox) >= same_label_nms_iou
+                _same_conflict_group(kept.label, det.label, conflict_groups)
+                and bbox_iou(kept.bbox, det.bbox) >= same_label_nms_iou
                 for kept in deduped
             ):
                 continue
@@ -255,16 +268,19 @@ class DetectionStabilizer:
                 iou = bbox_iou(det.bbox, tr_box)
                 tr_thin = min(tr_box[2] - tr_box[0], tr_box[3] - tr_box[1]) <= 60
                 if iou < self.iou_threshold:
-                    # Thin/small handheld objects (pens, keys) can shift >100% of their width
-                    # between frames; fall back to center-distance matching for them.
+                    # Thin/long handheld objects (e.g. horizontal pens) shift across frames;
+                    # scale center-distance tolerance to object length instead of a fixed 48 px.
                     if not (det_thin or tr_thin):
                         continue
+                    tr_w = tr_box[2] - tr_box[0]
+                    tr_h = tr_box[3] - tr_box[1]
+                    max_shift = max(64.0, 0.45 * max(det.width, det.height, tr_w, tr_h))
                     tr_cx = (tr_box[0] + tr_box[2]) / 2.0
                     tr_cy = (tr_box[1] + tr_box[3]) / 2.0
                     dist_sq = (det_cx - tr_cx) ** 2 + (det_cy - tr_cy) ** 2
-                    if dist_sq > 48.0 * 48.0:
+                    if dist_sq > max_shift * max_shift:
                         continue
-                    match_score = 0.05 * (1.0 - min(1.0, (dist_sq ** 0.5) / 48.0))
+                    match_score = 0.05 * (1.0 - min(1.0, (dist_sq ** 0.5) / max_shift))
                 else:
                     match_score = iou
                 # Slightly prefer tracks sharing the same color when similar boxes overlap.

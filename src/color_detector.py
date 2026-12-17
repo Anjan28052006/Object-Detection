@@ -53,15 +53,15 @@ def _pixels_to_color_hist(bgr_pixels: Any) -> Any:
     total = float(len(h))
     hist = np.zeros(len(CANONICAL_COLORS), dtype=np.float32)
 
-    # Chromatic vs neutral split carefully preserves dark colored items (e.g. dark blue pen)
-    # while routing true matte black/white/gray into achromatic buckets.
-    is_vivid = (s >= 68) & (v >= 38)
-    is_soft_color = (s >= 42) & (v >= 95)
+    # Chromatic vs neutral split preserves colored items under dim/soft webcam lighting
+    # while keeping neutral gray walls/white highlights (low saturation) in achromatic buckets.
+    is_vivid = (s >= 58) & (v >= 38)
+    is_soft_color = (s >= 38) & (v >= 85)
     is_chromatic = is_vivid | is_soft_color
 
-    is_black = (~is_chromatic) & ((v < 65) | ((v < 85) & (s < 48)))
-    is_white = (~is_chromatic) & (~is_black) & (s < 45) & (v >= 175)
-    is_gray = (~is_chromatic) & (~is_black) & (~is_white) & (s < 45)
+    is_black = (~is_chromatic) & ((v < 65) | ((v < 85) & (s < 42)))
+    is_white = (~is_chromatic) & (~is_black) & (s < 38) & (v >= 178)
+    is_gray = (~is_chromatic) & (~is_black) & (~is_white) & (s < 38)
     # Muted warm low-saturation dark/tan regions fall into brown
     is_muted_warm = (~is_chromatic) & (~is_black) & (~is_white) & (~is_gray)
 
