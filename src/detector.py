@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import gc
 from pathlib import Path
 import threading
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from config import BASE_DIR
+from config import (
+    BASE_DIR,
+    DETECTION_LABEL_ALIASES,
+    HIGH_CONFIDENCE_CLASSES,
+    HIGH_CONFIDENCE_MIN_SCORE,
+    NORMAL_OBJECT_MIN_SCORE,
+    SMALL_HANDHELD_CLASSES,
+)
 
 try:
     import numpy as np
@@ -81,6 +89,12 @@ def extract_detections(
     results: Sequence,
     class_names: Sequence[str],
     confidence_threshold: float = 0.25,
+    label_aliases: Optional[Dict[str, str]] = None,
+    same_label_nms_iou: float = 0.50,
+    high_conf_classes: Optional[Sequence[str] | frozenset[str]] = None,
+    high_conf_min_score: float = 0.28,
+    small_classes: Optional[Sequence[str] | frozenset[str]] = None,
+    normal_min_score: float = 0.18,
 ) -> List[Detection]:
     """Convert Ultralytics prediction output into structured Detection objects.
 
@@ -115,12 +129,33 @@ def extract_detections(
         else:
             label = f"class_{cls_idx}"
 
+        if label_aliases:
+            label = label_aliases.get(label, label)
+
+        if high_conf_classes and label in high_conf_classes:
+            if conf < max(confidence_threshold, high_conf_min_score):
+                continue
+        elif small_classes is not None and label not in small_classes:
+            if conf < max(confidence_threshold, normal_min_score):
+                continue
+
         x1, y1, x2, y2 = (int(round(v)) for v in coords[:4])
         if x2 <= x1 or y2 <= y1:
             continue
         detections.append(Detection(label=label, confidence=conf, bbox=(x1, y1, x2, y2)))
 
     detections.sort(key=lambda d: d.confidence, reverse=True)
+    if label_aliases and len(detections) > 1:
+        # Collapse duplicate detections produced by synonym prompts (e.g. "pen" + "ballpoint pen").
+        deduped: List[Detection] = []
+        for det in detections:
+            if any(
+                kept.label == det.label and bbox_iou(kept.bbox, det.bbox) >= same_label_nms_iou
+                for kept in deduped
+            ):
+                continue
+            deduped.append(det)
+        return deduped
     return detections
 
 
@@ -210,18 +245,32 @@ class DetectionStabilizer:
         # Greedy matching by highest confidence detection to best matching same-label track.
         for det in detections:
             best_idx: Optional[int] = None
-            best_score = self.iou_threshold - 1e-6
+            best_score = -1.0
+            det_cx, det_cy = det.center
+            det_thin = min(det.width, det.height) <= 60
             for t_idx, tr in enumerate(self._tracks):
                 if t_idx in matched_tracks or tr.label != det.label:
                     continue
                 tr_box = (int(round(tr.bbox[0])), int(round(tr.bbox[1])), int(round(tr.bbox[2])), int(round(tr.bbox[3])))
                 iou = bbox_iou(det.bbox, tr_box)
+                tr_thin = min(tr_box[2] - tr_box[0], tr_box[3] - tr_box[1]) <= 60
                 if iou < self.iou_threshold:
-                    continue
+                    # Thin/small handheld objects (pens, keys) can shift >100% of their width
+                    # between frames; fall back to center-distance matching for them.
+                    if not (det_thin or tr_thin):
+                        continue
+                    tr_cx = (tr_box[0] + tr_box[2]) / 2.0
+                    tr_cy = (tr_box[1] + tr_box[3]) / 2.0
+                    dist_sq = (det_cx - tr_cx) ** 2 + (det_cy - tr_cy) ** 2
+                    if dist_sq > 48.0 * 48.0:
+                        continue
+                    match_score = 0.05 * (1.0 - min(1.0, (dist_sq ** 0.5) / 48.0))
+                else:
+                    match_score = iou
                 # Slightly prefer tracks sharing the same color when similar boxes overlap.
                 tr_color, _ = tr.best_color
                 tie_boost = 0.05 if (det.color and tr_color == det.color) else 0.0
-                score = iou + tie_boost
+                score = match_score + tie_boost
                 if score > best_score:
                     best_score = score
                     best_idx = t_idx
@@ -401,6 +450,7 @@ class ObjectDetector:
                     resolved_model = self.model_name
                 model = YOLOWorld(resolved_model)
                 model.set_classes(list(self._classes))
+                gc.collect()
                 self._model = model
             except Exception as exc:
                 raise DetectorError(
@@ -419,6 +469,7 @@ class ObjectDetector:
             if self._model is not None:
                 try:
                     self._model.set_classes(list(self._classes))
+                    gc.collect()
                 except Exception as exc:
                     raise DetectorError(f"Failed to update YOLO-World classes: {exc}") from exc
             return list(self._classes)
@@ -439,6 +490,7 @@ class ObjectDetector:
             if self._model is not None:
                 try:
                     self._model.set_classes(list(updated))
+                    gc.collect()
                 except Exception as exc:
                     raise DetectorError(f"Failed to register class '{target}': {exc}") from exc
             self._classes = updated
@@ -459,6 +511,8 @@ class ObjectDetector:
                     source=frame,
                     conf=self.confidence_threshold,
                     imgsz=self.image_size,
+                    iou=0.45,
+                    max_det=100,
                     verbose=False,
                 )
             except Exception as exc:
@@ -468,4 +522,9 @@ class ObjectDetector:
             results=results,
             class_names=classes_snapshot,
             confidence_threshold=self.confidence_threshold,
+            label_aliases=DETECTION_LABEL_ALIASES,
+            high_conf_classes=HIGH_CONFIDENCE_CLASSES,
+            high_conf_min_score=HIGH_CONFIDENCE_MIN_SCORE,
+            small_classes=SMALL_HANDHELD_CLASSES,
+            normal_min_score=NORMAL_OBJECT_MIN_SCORE,
         )

@@ -15,70 +15,129 @@ MODELS_DIR = BASE_DIR / "models"
 # Combines common household/office items with handheld objects (including "pen")
 # so the system detects all everyday objects rather than only a single class.
 DEFAULT_TARGET_CLASSES: Tuple[str, ...] = (
-    # Handheld & desk objects
+    # Pens, writing & desk objects (strong CLIP prompts for pens; no stick-like distractors)
     "pen",
+    "ballpoint pen",
+    "ink pen",
+    "fountain pen",
+    "writing pen",
+    "gel pen",
+    "plastic pen",
     "pencil",
+    "mechanical pencil",
     "marker",
     "highlighter",
     "notebook",
     "book",
     "paper",
+    "folder",
     "scissors",
     "stapler",
-    "ruler",
+    "tape",
     "eraser",
     "calculator",
-    "glasses",
-    "keys",
-    "wallet",
+    # Watches, eyewear & personal carry
     "watch",
+    "wristwatch",
+    "smartwatch",
+    "analog watch",
+    "digital watch",
+    "glasses",
+    "eyeglasses",
+    "sunglasses",
+    "ring",
+    "bracelet",
+    "necklace",
+    "key",
+    "keys",
+    "house key",
+    "car key",
+    "metal key",
+    "set of keys",
+    "keychain",
+    "wallet",
+    "purse",
     "card",
+    "id card",
+    "credit card",
     "coin",
-    # Electronics & accessories
+    # Electronics, cables & gadgets
     "cell phone",
+    "smartphone",
+    "tablet",
+    "ipad",
     "laptop",
     "computer mouse",
     "keyboard",
     "monitor",
     "tv",
     "remote",
+    "remote control",
+    "game controller",
     "headphones",
     "earbuds",
+    "earphones",
+    "airpods",
+    "speaker",
+    "microphone",
     "charger",
+    "power bank",
+    "adapter",
     "cable",
     "usb drive",
+    "hard drive",
+    "battery",
     "camera",
+    "webcam",
     "flashlight",
-    # Kitchen & drinkware
+    "desk lamp",
+    # Kitchen, drinkware & food
     "bottle",
+    "water bottle",
+    "thermos",
     "cup",
     "mug",
+    "coffee mug",
+    "glass",
+    "can",
+    "soda can",
+    "jar",
     "bowl",
     "plate",
     "spoon",
     "fork",
     "knife",
+    "kettle",
     "apple",
     "banana",
     "orange",
-    # Bags, wearables & furniture / scene context
+    "sandwich",
+    "snack",
+    # Everyday household & bags (no clothing or pen-lookalike stick clutter)
+    "umbrella",
     "backpack",
     "handbag",
+    "tote bag",
     "suitcase",
-    "umbrella",
-    "hat",
-    "shoe",
-    "chair",
-    "couch",
-    "desk",
-    "dining table",
-    "bed",
+    "box",
+    "tissue box",
+    "mirror",
+    "fan",
     "clock",
+    "alarm clock",
     "vase",
     "potted plant",
-    "toothbrush",
     "teddy bear",
     "sports ball",
+    "guitar",
+    # Scene furniture & context (marked non-holdable)
+    "chair",
+    "couch",
+    "sofa",
+    "desk",
+    "table",
+    "dining table",
+    "bed",
     "person",
 )
 
@@ -91,7 +150,9 @@ NON_HOLDABLE_CLASSES: frozenset[str] = frozenset(
         "person",
         "chair",
         "couch",
+        "sofa",
         "desk",
+        "table",
         "dining table",
         "bed",
         "tv",
@@ -100,6 +161,70 @@ NON_HOLDABLE_CLASSES: frozenset[str] = frozenset(
         "suitcase",
     }
 )
+
+
+# Maps descriptive CLIP detection prompts back to canonical labels so synonymous
+# prompts boost recall without cluttering screen labels or voice answers.
+DETECTION_LABEL_ALIASES: dict[str, str] = {
+    "ballpoint pen": "pen",
+    "ink pen": "pen",
+    "fountain pen": "pen",
+    "writing pen": "pen",
+    "gel pen": "pen",
+    "plastic pen": "pen",
+    "mechanical pencil": "pencil",
+    "wristwatch": "watch",
+    "smartwatch": "watch",
+    "analog watch": "watch",
+    "digital watch": "watch",
+    "eyeglasses": "glasses",
+    "sunglasses": "glasses",
+    "smartphone": "cell phone",
+    "water bottle": "bottle",
+    "coffee mug": "mug",
+    "earphones": "earbuds",
+    "airpods": "earbuds",
+    "remote control": "remote",
+    "key": "keys",
+    "house key": "keys",
+    "car key": "keys",
+    "metal key": "keys",
+    "set of keys": "keys",
+    "keychain": "keys",
+    "tote bag": "handbag",
+    "sofa": "couch",
+    "table": "dining table",
+    "soda can": "can",
+    "alarm clock": "clock",
+}
+
+# 3-tier confidence thresholds:
+# - Small/thin handheld items (pen, keys, watch, etc.) use the base floor (0.08)
+# - Normal everyday objects (bottle, cup, cell phone, etc.) require >= 0.18
+# - Large scene/furniture classes require >= 0.28 so the HUD stays clean.
+SMALL_HANDHELD_CLASSES: frozenset[str] = frozenset(
+    {
+        "pen",
+        "pencil",
+        "marker",
+        "highlighter",
+        "watch",
+        "glasses",
+        "ring",
+        "bracelet",
+        "necklace",
+        "keys",
+        "card",
+        "coin",
+        "earbuds",
+        "usb drive",
+    }
+)
+NORMAL_OBJECT_MIN_SCORE: float = 0.18
+HIGH_CONFIDENCE_CLASSES: frozenset[str] = NON_HOLDABLE_CLASSES | frozenset(
+    {"laptop", "keyboard", "fan", "mirror"}
+)
+HIGH_CONFIDENCE_MIN_SCORE: float = 0.28
 
 
 # Friendly spoken-word aliases normalized to our active vocabulary labels.
@@ -117,18 +242,25 @@ CLASS_ALIASES: dict[str, str] = {
     "sunglasses": "glasses",
     "spectacles": "glasses",
     "earphones": "earbuds",
+    "airpods": "earbuds",
     "headset": "headphones",
     "coffee mug": "mug",
     "coffee cup": "cup",
     "teacup": "cup",
-    "glass": "cup",
     "id card": "card",
     "ballpoint": "pen",
     "ballpoint pen": "pen",
+    "ink pen": "pen",
     "fountain pen": "pen",
+    "mechanical pencil": "pencil",
     "sharpie": "marker",
     "notepad": "notebook",
+    "wristwatch": "watch",
+    "smartwatch": "watch",
+    "analog watch": "watch",
+    "digital watch": "watch",
     "table": "dining table",
+    "sofa": "couch",
     "television": "tv",
     "computer screen": "monitor",
     "laptop screen": "monitor",
@@ -182,24 +314,24 @@ COLOR_SKIP_CLASSES: frozenset[str] = frozenset({"person"})
 class AppConfig:
     """Central runtime configuration for camera, models, holding logic, and voice."""
 
-    # Webcam settings
+    # Webcam settings (640x480 reduces commit memory pressure and matches YOLO 640px 1:1)
     camera_index: int = 0
-    frame_width: int = 1280
-    frame_height: int = 720
+    frame_width: int = 640
+    frame_height: int = 480
     camera_fps: int = 30
     window_name: str = "Real-Time Voice-Controlled Object Detection"
 
     # YOLO-World detector settings
-    yolo_model_name: str = "yolov8s-worldv2.pt"
-    confidence_threshold: float = 0.25
-    yolo_image_size: int = 480
+    yolo_model_name: str = "yolov8m-worldv2.pt"
+    confidence_threshold: float = 0.08
+    yolo_image_size: int = 640
     target_classes: Tuple[str, ...] = field(default_factory=lambda: DEFAULT_TARGET_CLASSES)
 
     # Temporal stabilization settings (prevents flickering boxes & holding status)
-    stabilizer_iou_threshold: float = 0.30
-    stabilizer_max_missed_frames: int = 3
+    stabilizer_iou_threshold: float = 0.20
+    stabilizer_max_missed_frames: int = 4
     stabilizer_min_confirm_frames: int = 2
-    stabilizer_immediate_confidence: float = 0.45
+    stabilizer_immediate_confidence: float = 0.18
     stabilizer_bbox_alpha: float = 0.55
     holding_grace_frames: int = 2
 
@@ -221,7 +353,7 @@ class AppConfig:
     uncertain_norm_margin: float = 0.25
     holding_distance_threshold_px: float = 55.0
     uncertain_distance_margin_px: float = 20.0
-    min_certain_object_confidence: float = 0.35
+    min_certain_object_confidence: float = 0.16
     edge_occlusion_margin_px: int = 8
     edge_occlusion_margin_ratio: float = 0.012
     max_holdable_frame_area_ratio: float = 0.45
