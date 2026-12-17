@@ -251,6 +251,12 @@ class ObjectDetectionApp:
             target_classes=self.config.target_classes,
             confidence_threshold=self.config.confidence_threshold,
             image_size=self.config.yolo_image_size,
+            device=self.config.compute_device,
+            custom_model_path=self.config.custom_model_path,
+            custom_confidence_threshold=self.config.custom_confidence_threshold,
+            detector_mode=self.config.detector_mode,
+            open_vocab_fallback_stride=self.config.open_vocab_fallback_stride,
+            enable_small_hand_roi=self.config.enable_small_hand_roi,
         )
         self.stabilizer = DetectionStabilizer(
             iou_threshold=self.config.stabilizer_iou_threshold,
@@ -293,6 +299,9 @@ class ObjectDetectionApp:
             mic_device_index=self.config.voice_mic_device_index,
             enable_gemini_fallback=self.config.enable_gemini_fallback,
             gemini_model=self.config.gemini_model,
+            energy_min=self.config.voice_energy_min,
+            energy_max=self.config.voice_energy_max,
+            language=self.config.voice_language,
         )
 
         # Async inference synchronization & display window mode
@@ -347,8 +356,12 @@ class ObjectDetectionApp:
             if frame is None:
                 continue
 
+            hands, hand_ok = self.hand_detector.detect(frame)
             try:
-                raw_detections = self.detector.detect(frame)
+                raw_detections = self.detector.detect(
+                    frame,
+                    hand_boxes=[h.bbox for h in hands] if hands else None,
+                )
             except DetectorError as exc:
                 print(f"[ERROR] Detection failed: {exc}")
                 raw_detections = []
@@ -360,7 +373,6 @@ class ObjectDetectionApp:
                 crop_margin_ratio=self.config.color_crop_margin_ratio,
             )
             detections = self.stabilizer.update(colored_detections)
-            hands, hand_ok = self.hand_detector.detect(frame)
             active_focus = self.shared_state.get_focus()
 
             assessment = assess_scene(
@@ -393,9 +405,13 @@ class ObjectDetectionApp:
             print("Install dependencies with: pip install -r requirements.txt")
             return 1
 
-        print("[INFO] Loading YOLO-World model (this only happens once)...")
+        print("[INFO] Loading object detector model(s) (this only happens once)...")
         try:
             self.detector.load()
+            print(
+                f"[INFO] Detector ready (mode={self.detector.active_mode}, "
+                f"device={self.detector.active_device})."
+            )
         except DetectorError as exc:
             print(f"[ERROR] {exc}")
             return 1

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 import sys
 from typing import List, Optional
 
@@ -38,6 +39,31 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default=defaults.yolo_model_name,
         help=f"YOLO-World model filename or path (default: {defaults.yolo_model_name}).",
+    )
+    parser.add_argument(
+        "--custom-model",
+        type=Path,
+        default=defaults.custom_model_path,
+        help=f"Optional fine-tuned YOLO weights for hybrid/custom mode (default: {defaults.custom_model_path}).",
+    )
+    parser.add_argument(
+        "--detector-mode",
+        type=str,
+        choices=("auto", "hybrid", "custom", "yolo-world"),
+        default=defaults.detector_mode,
+        help=f"Detection pipeline mode (default: {defaults.detector_mode}).",
+    )
+    parser.add_argument(
+        "--device",
+        type=str,
+        default=defaults.compute_device,
+        help=f"Compute device ('auto', 'cpu', 'cuda:0', 'mps', 'xpu'; default: {defaults.compute_device}).",
+    )
+    parser.add_argument(
+        "--custom-conf",
+        type=float,
+        default=defaults.custom_confidence_threshold,
+        help=f"Custom trained YOLO confidence threshold between 0.05 and 0.95 (default: {defaults.custom_confidence_threshold}).",
     )
     parser.add_argument(
         "--imgsz",
@@ -76,6 +102,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional microphone device index for SpeechRecognition (default: OS default).",
     )
     parser.add_argument(
+        "--voice-lang",
+        type=str,
+        default=defaults.voice_language,
+        help=f"Google Speech Recognition language tag, e.g. en-US or en-IN (default: {defaults.voice_language}).",
+    )
+    parser.add_argument(
         "--no-voice",
         action="store_true",
         help="Start with voice recognition muted (press V anytime to enable).",
@@ -84,6 +116,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-color",
         action="store_true",
         help="Disable per-object HSV color classification.",
+    )
+    parser.add_argument(
+        "--no-small-roi",
+        action="store_true",
+        help="Disable dynamic zoomed hand-ROI pass for very small held objects.",
     )
     parser.add_argument(
         "--fullscreen",
@@ -107,8 +144,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
 
-    if not 0.05 <= args.conf <= 0.95:
-        print("[ERROR] --conf must be between 0.05 and 0.95.", file=sys.stderr)
+    if not 0.05 <= args.conf <= 0.95 or not 0.05 <= args.custom_conf <= 0.95:
+        print("[ERROR] --conf and --custom-conf must be between 0.05 and 0.95.", file=sys.stderr)
         return 2
     if not 0.05 <= args.hand_conf <= 0.95:
         print("[ERROR] --hand-conf must be between 0.05 and 0.95.", file=sys.stderr)
@@ -127,6 +164,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         camera_index=args.camera,
         frame_width=args.width,
         frame_height=args.height,
+        compute_device=args.device,
+        detector_mode=args.detector_mode,
+        custom_model_path=args.custom_model,
+        custom_confidence_threshold=args.custom_conf,
+        enable_small_hand_roi=not args.no_small_roi,
         yolo_model_name=args.model,
         yolo_image_size=args.imgsz,
         confidence_threshold=args.conf,
@@ -134,6 +176,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         holding_distance_threshold_px=args.hold_threshold,
         holding_norm_threshold=args.hold_norm,
         voice_mic_device_index=args.mic_index,
+        voice_language=args.voice_lang,
         voice_enabled_on_start=not args.no_voice,
         enable_color_detection=not args.no_color,
         fullscreen=args.fullscreen,
