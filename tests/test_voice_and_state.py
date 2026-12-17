@@ -9,7 +9,7 @@ from src.holding_logic import (
     assess_scene,
 )
 from src.speech_output import SpeechOutput
-from src.voice_assistant import SharedDetectionState, answer_intent, parse_intent
+from src.voice_assistant import SharedDetectionState, answer_intent, parse_intent, select_best_transcript
 from tests.test_holding_logic import _make_hand
 
 
@@ -76,6 +76,9 @@ def test_required_and_compound_voice_intents() -> None:
         "Remove focus": ("clear_focus", None, None, None, ()),
         "Turn off focus": ("clear_focus", None, None, None, ()),
         "Normal mode": ("clear_focus", None, None, None, ()),
+        "Recalibrate mic": ("calibrate", None, None, None, ()),
+        "Are there two markers?": ("check_count", "marker", None, 2, ()),
+        "Focus on blue highlighter pen": ("set_focus", "marker", "blue", None, ()),
         "Is there an orange?": ("check_presence", "orange", None, None, ()),
         "Is there an orange pen?": ("check_presence", "pen", "orange", None, ()),
         "Is there a red pen and a blue pen?": (
@@ -141,3 +144,15 @@ def test_speech_output_repeat_suppression_tracks_question_and_state() -> None:
     assert tts.speak("I can see 1 pen.", state_signature=sig_a, question="status") is True
     # State changed -> NOT suppressed
     assert tts.speak("I can see 1 pen.", state_signature=sig_b, question="what is on screen") is True
+
+
+def test_select_best_transcript_recovers_domain_intent_from_alternatives() -> None:
+    stt_dict = {
+        "alternative": [
+            {"transcript": "is there a pan", "confidence": 0.91},
+            {"transcript": "is there a pen", "confidence": 0.88},
+        ],
+        "final": True,
+    }
+    assert select_best_transcript(stt_dict, ("pen", "pencil", "marker")) == "is there a pen"
+    assert select_best_transcript({"alternative": [{"transcript": "hello world"}]}, CLASSES) == "hello world"

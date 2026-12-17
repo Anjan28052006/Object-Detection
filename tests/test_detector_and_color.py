@@ -1,15 +1,19 @@
 """Unit tests for YOLO detection extraction, stabilization, HSV color, and rendering."""
 
 from types import SimpleNamespace
+from pathlib import Path
 import cv2
 import numpy as np
 
+import src.detector as detector_mod
 from src.color_detector import annotate_detection_colors, normalize_color_name
 from src.detector import (
     Detection,
     DetectionStabilizer,
+    ObjectDetector,
     draw_detections,
     extract_detections,
+    merge_hybrid_detections,
     summarize_colored_detections,
 )
 from src.holding_logic import FocusTarget, assess_scene
@@ -44,9 +48,18 @@ def test_high_conf_filter_suppresses_low_conf_phone_hallucinations() -> None:
     import config as cfg_mod
 
     fake_boxes = _FakeBoxes(
-        xyxy=np.array([[10, 10, 80, 120], [120, 120, 200, 210], [220, 200, 380, 218]], dtype=float),
-        conf=np.array([0.24, 0.27, 0.18], dtype=float),
-        cls=np.array([0, 1, 2], dtype=float),
+        xyxy=np.array(
+            [
+                [10, 10, 80, 120],
+                [120, 120, 200, 210],
+                [220, 200, 380, 218],
+                [400, 50, 456, 438],   # skinny 6.9:1 vertical stick falsely scored 0.60 phone
+                [500, 100, 660, 390],  # genuine ~1.8:1 rectangular phone at 0.60
+            ],
+            dtype=float,
+        ),
+        conf=np.array([0.44, 0.27, 0.18, 0.60, 0.60], dtype=float),
+        cls=np.array([0, 1, 2, 0, 0], dtype=float),
     )
     fake_res = [SimpleNamespace(boxes=fake_boxes, names={0: "cell phone", 1: "glasses", 2: "pen"})]
     dets = extract_detections(
@@ -57,8 +70,26 @@ def test_high_conf_filter_suppresses_low_conf_phone_hallucinations() -> None:
         high_conf_min_score=cfg_mod.HIGH_CONFIDENCE_MIN_SCORE,
         small_classes=cfg_mod.SMALL_HANDHELD_CLASSES,
         normal_min_score=cfg_mod.NORMAL_OBJECT_MIN_SCORE,
+        strict_classes=cfg_mod.STRICT_WORLD_CLASSES,
+        strict_min_score=cfg_mod.STRICT_WORLD_MIN_SCORE,
+        aspect_capped_classes=cfg_mod.ASPECT_CAPPED_FLAT_CLASSES,
+        max_aspect_ratio=cfg_mod.FLAT_CLASS_MAX_ASPECT_RATIO,
     )
-    assert [d.label for d in dets] == ["pen"]
+    assert [(d.label, d.bbox) for d in dets] == [("cell phone", (500, 100, 660, 390)), ("pen", (220, 200, 380, 218))]
+
+
+def test_merge_hybrid_detections_suppresses_overlapping_false_phone_and_keeps_context() -> None:
+    custom_pen = Detection("pen", 0.52, (120, 200, 280, 222))
+    world_false_phone = Detection("cell phone", 0.54, (115, 175, 285, 290))
+    world_marker_dup = Detection("marker", 0.56, (122, 199, 278, 223))
+    world_notebook = Detection("notebook", 0.68, (80, 160, 420, 400))
+    world_person = Detection("person", 0.91, (40, 20, 580, 470))
+
+    merged = merge_hybrid_detections(
+        [custom_pen],
+        [world_false_phone, world_marker_dup, world_notebook, world_person],
+    )
+    assert [d.label for d in merged] == ["person", "notebook", "pen"]
 
 
 def test_cross_class_conflict_suppresses_pen_vs_marker_duplicate_and_tracks_horizontal() -> None:
@@ -101,6 +132,27 @@ def test_color_classifier_separates_thin_diagonal_pens_and_skips_person() -> Non
     assert normalize_color_name("navy") == "blue"
 
 
+def test_color_classifier_handles_low_light_sensor_noise_glare_and_skin_surround() -> None:
+    # Simulate dim indoor skin/wall surround where low-light black pens pick up slight
+    # BGR noise (BGR 22, 34, 24) and glossy overhead specular white glare.
+    scene = np.full((320, 480, 3), (138, 168, 205), dtype=np.uint8)
+    # 1. Noisy dark matte black pen held near skin-toned face/neck
+    cv2.line(scene, (90, 40), (96, 260), (22, 34, 24), 16)
+    cv2.line(scene, (92, 95), (94, 155), (210, 212, 215), 2)  # glossy highlight line
+    # 2. Bright yellow marker diagonally across surround
+    cv2.line(scene, (200, 60), (310, 210), (20, 225, 235), 14)
+    # 3. Purple pen diagonally across surround
+    cv2.line(scene, (340, 60), (430, 220), (185, 40, 145), 14)
+
+    dets = [
+        Detection("pen", 0.90, (78, 35, 110, 265)),
+        Detection("marker", 0.88, (192, 54, 318, 218)),
+        Detection("pen", 0.86, (332, 54, 438, 228)),
+    ]
+    out = annotate_detection_colors(scene, dets)
+    assert [d.color for d in out] == ["black", "yellow", "purple"]
+
+
 def test_stabilizer_smooths_color_votes_and_focus_dims_non_matches() -> None:
     frame = np.zeros((480, 640, 3), dtype=np.uint8)
     stab = DetectionStabilizer(max_missed_frames=2, min_confirm_frames=2, immediate_confidence=0.45)
@@ -130,3 +182,121 @@ def test_stabilizer_smooths_color_votes_and_focus_dims_non_matches() -> None:
     canvas = frame.copy()
     drawn = draw_detections(canvas, scene.detections, scene.status_tags, copy=False)
     assert drawn is canvas and drawn.shape == frame.shape
+
+
+def test_object_detector_hybrid_routes_custom_and_open_vocab(tmp_path, monkeypatch) -> None:
+    weights_file = tmp_path / "custom_best.pt"
+    weights_file.write_bytes(b"fake-weights")
+
+    world_calls = []
+
+    class _FakeCustomYOLO:
+        def __init__(self, _path: str) -> None:
+            self.names = {0: "pen", 1: "keys", 2: "glasses"}
+
+        def predict(self, **_kwargs):
+            boxes = _FakeBoxes(
+                xyxy=np.array([[100, 120, 220, 140]], dtype=float),
+                conf=np.array([0.62], dtype=float),
+                cls=np.array([0], dtype=float),
+            )
+            return [SimpleNamespace(boxes=boxes, names=self.names)]
+
+    class _FakeWorldYOLO:
+        def __init__(self, _path: str) -> None:
+            self.classes_set: list[str] = []
+            self.names: dict[int, str] = {}
+
+        def set_classes(self, classes) -> None:
+            self.classes_set = list(classes)
+            self.names = {i: c for i, c in enumerate(self.classes_set)}
+
+        def predict(self, **_kwargs):
+            world_calls.append(list(self.classes_set))
+            idx = self.classes_set.index("bottle") if "bottle" in self.classes_set else 0
+            boxes = _FakeBoxes(
+                xyxy=np.array([[300, 150, 380, 320]], dtype=float),
+                conf=np.array([0.55], dtype=float),
+                cls=np.array([idx], dtype=float),
+            )
+            return [SimpleNamespace(boxes=boxes, names=self.names)]
+
+    monkeypatch.setattr(detector_mod, "YOLO", _FakeCustomYOLO)
+    monkeypatch.setattr(detector_mod, "YOLOWorld", _FakeWorldYOLO)
+
+    det = ObjectDetector(
+        model_name="yolov8m-worldv2.pt",
+        target_classes=("pen", "keys", "bottle", "glasses"),
+        confidence_threshold=0.14,
+        device="cpu",
+        custom_model_path=weights_file,
+        custom_confidence_threshold=0.15,
+        detector_mode="auto",
+        open_vocab_fallback_stride=2,
+    )
+    det.load()
+    assert det.active_mode == "hybrid" and det.active_device == "cpu"
+    # 'glasses' stays custom-only while 'pen' and 'keys' remain in dual YOLO-World ensemble
+    assert det._model.classes_set == ["pen", "keys", "bottle"]
+
+    frame = np.zeros((480, 640, 3), dtype=np.uint8)
+    out1 = det.detect(frame)
+    out2 = det.detect(frame)
+    assert len(world_calls) == 1
+    assert sorted(d.label for d in out1) == ["bottle", "pen"]
+    assert sorted(d.label for d in out2) == ["bottle", "pen"]
+
+    added, updated_classes = det.add_class("stapler")
+    assert added is True and "stapler" in updated_classes
+    assert "stapler" in det._model.classes_set
+    added_pen, _ = det.add_class("pen")
+    assert added_pen is False
+
+
+def test_hand_roi_zoom_recovers_small_object_only_when_needed(monkeypatch) -> None:
+    weights_file = Path("tests")  # dummy sentinel patched via monkeypatch
+    calls = []
+
+    class _FakeSmallCustomYOLO:
+        def __init__(self, _path: str) -> None:
+            self.names = {0: "pen"}
+
+        def predict(self, source=None, **_kwargs):
+            h, w = source.shape[:2]
+            calls.append((w, h))
+            # Miss on full 1280x720 frame, hit cleanly inside zoomed hand ROI
+            if w >= 1000:
+                boxes = _FakeBoxes(np.empty((0, 4)), np.empty((0,)), np.empty((0,)))
+            else:
+                boxes = _FakeBoxes(
+                    xyxy=np.array([[40, 60, 120, 180]], dtype=float),
+                    conf=np.array([0.22], dtype=float),
+                    cls=np.array([0], dtype=float),
+                )
+            return [SimpleNamespace(boxes=boxes, names=self.names)]
+
+    monkeypatch.setattr(detector_mod, "YOLO", _FakeSmallCustomYOLO)
+    from src.device_utils import DeviceInfo
+
+    det = ObjectDetector(
+        custom_model_path=weights_file,
+        detector_mode="custom",
+        device="cuda:0",
+        custom_confidence_threshold=0.12,
+        enable_small_hand_roi=True,
+    )
+    det._custom_model = _FakeSmallCustomYOLO("fake")
+    det._custom_class_list = ["pen"]
+    det._custom_classes = frozenset({"pen"})
+    det._classes = ["pen"]
+    det._active_mode = "custom"
+    det.device_info = DeviceInfo(device="cuda:0", backend="cuda", name="MockGPU", vram_gb=4.0, is_gpu=True)
+
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    roi_box = det._compute_hand_roi_box([(500, 300, 640, 460)], 1280, 720)
+    assert roi_box is not None
+    # Hand-ROI runs on non-world cadence (or standalone custom mode where run_world=False)
+    dets = det.detect(frame, hand_boxes=[(500, 300, 640, 460)])
+    assert len(calls) == 2  # full frame + 1 zoomed hand ROI
+    assert len(dets) == 1 and dets[0].label == "pen"
+    assert dets[0].bbox == (roi_box[0] + 40, roi_box[1] + 60, roi_box[0] + 120, roi_box[1] + 180)
