@@ -334,8 +334,8 @@ class AppConfig:
     edge_occlusion_margin_ratio: float = 0.012
     max_holdable_frame_area_ratio: float = 0.45
 
-    # Voice recognition & speech output settings
-    voice_enabled_on_start: bool = True
+    # Voice recognition & speech output settings (off by default when integrated with Sankalpa)
+    voice_enabled_on_start: bool = False
     voice_mic_device_index: Optional[int] = None
     voice_listen_timeout_s: float = 1.0
     voice_phrase_time_limit_s: float = 6.0
@@ -350,6 +350,11 @@ class AppConfig:
     repeat_speech_cooldown_s: float = 3.0
     enable_gemini_fallback: bool = False  # Optional; basic answers never depend on Gemini
     gemini_model: str = "gemini-2.5-flash"
+
+    # Local IPC bridge settings (allows Sankalpa / external tools to query live webcam state)
+    enable_vision_bridge: bool = True
+    vision_bridge_host: str = "127.0.0.1"
+    vision_bridge_port: int = 47614
 
     # Color classification & focus filtering settings
     enable_color_detection: bool = True
