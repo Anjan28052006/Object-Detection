@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import textwrap
 import threading
 import time
 from typing import Any, List, Optional, Tuple
@@ -14,6 +13,7 @@ from .detector import DetectionStabilizer, DetectorError, ObjectDetector, draw_d
 from .hand_detector import HandDetector, draw_hand_landmarks
 from .holding_logic import HoldingHysteresis, SceneAssessment, assess_scene
 from .speech_output import SpeechOutput
+from .vision_bridge import VisionBridgeServer
 from .voice_assistant import ParsedIntent, SharedDetectionState, VoiceAssistant, answer_intent
 
 try:
@@ -82,6 +82,26 @@ def clear_focus_button_rect(frame_width: int) -> Tuple[int, int, int, int]:
     return (x1, 8, x2, 36)
 
 
+_PANEL_OVERLAY_CACHE: Optional[Tuple[Tuple[int, ...], str, Any]] = None
+
+
+def _get_dark_panel_template(panel_roi: Any) -> Any:
+    """Reuse a single dark overlay buffer per `(shape, dtype)` instead of allocating every frame."""
+    global _PANEL_OVERLAY_CACHE
+    if np is None:
+        dark = panel_roi.copy()
+        dark[:] = (20, 20, 24)
+        return dark
+    key_shape = tuple(panel_roi.shape)
+    key_dtype = str(panel_roi.dtype)
+    cached = _PANEL_OVERLAY_CACHE
+    if cached is not None and cached[0] == key_shape and cached[1] == key_dtype:
+        return cached[2]
+    dark = np.full(key_shape, (20, 20, 24), dtype=panel_roi.dtype)
+    _PANEL_OVERLAY_CACHE = (key_shape, key_dtype, dark)
+    return dark
+
+
 def render_hud(
     frame: Any,
     assessment: Optional[SceneAssessment],
@@ -137,27 +157,18 @@ def render_hud(
 
     h, w = annotated.shape[:2]
 
-    # Top semi-transparent dark panel via ROI slice blend (avoids full-frame copy & blend).
-    panel_h = min(h, min(176, max(min(h, 142), int(h * 0.24))))
+    # Compact dark header panel for detection status, hands, focus, and FPS (Q&A handled by Sankalpa).
+    panel_h = min(h, 76)
     if panel_h > 0 and w > 0:
         panel_roi = annotated[0:panel_h, 0:w]
-        if np is not None:
-            dark_panel = np.full_like(panel_roi, (20, 20, 24))
-        else:
-            dark_panel = panel_roi.copy()
-            dark_panel[:] = (20, 20, 24)
+        dark_panel = _get_dark_panel_template(panel_roi)
         cv2.addWeighted(dark_panel, 0.72, panel_roi, 0.28, 0, dst=panel_roi)
 
-    voice_line = f"Voice: {ui_snapshot.get('voice_status', 'Unknown')}"
     focus_label = ui_snapshot.get("focus_text") or "All"
-    last_q = ui_snapshot.get("last_question") or "-"
-    last_a = ui_snapshot.get("last_answer") or "-"
 
     has_focus = bool(ui_snapshot.get("focus_text"))
     title_max_chars = max(36, (w - (210 if has_focus else 40)) // 10)
     max_chars = max(52, (w - 40) // 10)
-    q_lines = textwrap.wrap(f"Last Q: {last_q}", width=max_chars)[:1] or ["Last Q: -"]
-    a_lines = textwrap.wrap(f"Last A: {last_a}", width=max_chars)[:2] or ["Last A: -"]
 
     cv2.putText(
         annotated,
@@ -184,46 +195,23 @@ def render_hud(
             cv2.LINE_AA,
         )
 
-    line2 = f"{hand_line}  |  {voice_line}  |  Focus: {focus_label}  |  FPS: {fps:.1f}"
+    line2 = f"{hand_line}  |  Focus: {focus_label}  |  FPS: {fps:.1f}"
     cv2.putText(
         annotated,
         line2[: max_chars + 16],
-        (16, 54),
+        (16, 56),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.48,
         hand_color,
         1,
         cv2.LINE_AA,
     )
-    cv2.putText(
-        annotated,
-        q_lines[0],
-        (16, 82),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.50,
-        (210, 235, 255),
-        1,
-        cv2.LINE_AA,
-    )
-    y_cursor = 108
-    for line in a_lines:
-        cv2.putText(
-            annotated,
-            line,
-            (16, y_cursor),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.50,
-            (150, 255, 180),
-            1,
-            cv2.LINE_AA,
-        )
-        y_cursor += 22
 
     # Bottom controls legend bar
     cv2.rectangle(annotated, (0, h - 32), (w, h), (20, 20, 24), -1)
     cv2.putText(
         annotated,
-        "Controls: [Q] Quit   [V] Voice   [S] Status   [C/Esc] Remove Focus   [F] Fullscreen",
+        "Controls: [Q] Quit   [S] Status   [C/Esc] Remove Focus   [F] Fullscreen",
         (16, h - 10),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.48,
@@ -312,6 +300,17 @@ class ObjectDetectionApp:
         self._infer_thread: Optional[threading.Thread] = None
         self._fullscreen: bool = self.config.fullscreen
         self._clear_focus_requested = threading.Event()
+        self.vision_bridge: Optional[VisionBridgeServer] = (
+            VisionBridgeServer(
+                shared_state=self.shared_state,
+                voice_assistant=self.voice_assistant,
+                detector=self.detector,
+                host=self.config.vision_bridge_host,
+                port=self.config.vision_bridge_port,
+            )
+            if self.config.enable_vision_bridge
+            else None
+        )
 
     def _apply_window_mode(self) -> None:
         if cv2 is None:
@@ -326,7 +325,6 @@ class ObjectDetectionApp:
         clear_text = "Focus cleared. Showing all objects normally."
         self.shared_state.record_exchange(source_label, clear_text)
         print(f"[INFO] {clear_text}")
-        self.speech_output.speak(clear_text, question="clear_focus_action", force=True)
 
     def _on_mouse(self, event: int, x: int, y: int, _flags: int, _userdata: Any) -> None:
         if cv2 is None or event != cv2.EVENT_LBUTTONDOWN:
@@ -430,11 +428,6 @@ class ObjectDetectionApp:
             self.hand_detector.close()
             return 1
 
-        if not self.speech_output.start():
-            print(f"[WARNING] {self.speech_output.error_message}")
-        else:
-            print("[INFO] Offline speech engine ready.")
-
         self._infer_stop_event.clear()
         self._infer_thread = threading.Thread(
             target=self._inference_loop,
@@ -443,16 +436,26 @@ class ObjectDetectionApp:
         )
         self._infer_thread.start()
 
-        self.voice_assistant.start()
+        # Voice listening and spoken answers belong exclusively to Sankalpa.
+        self.shared_state.set_voice_status("Sankalpa")
+        print(
+            "[INFO] Running! Voice input & spoken answers are handled by Sankalpa. "
+            "Press Q to quit, S for status, C/Esc to remove focus, F for fullscreen."
+        )
+
+        if self.vision_bridge is not None:
+            self.vision_bridge.set_camera_ready(True)
+            if self.vision_bridge.start():
+                print(
+                    f"[INFO] Vision bridge listening on "
+                    f"{self.config.vision_bridge_host}:{self.vision_bridge.bound_port}."
+                )
+            else:
+                print(f"[WARNING] {self.vision_bridge.error_message}")
 
         cv2.namedWindow(self.config.window_name, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
         self._apply_window_mode()
         cv2.setMouseCallback(self.config.window_name, self._on_mouse)
-
-        print(
-            "[INFO] Running! Press Q to quit, V to toggle voice, S for status, "
-            "C/Esc to remove focus, F for fullscreen."
-        )
         prev_t = time.monotonic()
         fps = 0.0
 
@@ -492,19 +495,10 @@ class ObjectDetectionApp:
                 key = cv2.waitKey(15) & 0xFF
                 if key in (ord("q"), ord("Q")):
                     break
-                if key in (ord("v"), ord("V")):
-                    enabled = self.voice_assistant.toggle()
-                    print(f"[INFO] Voice assistant {'enabled' if enabled else 'muted'}.")
-                elif key in (ord("s"), ord("S")):
+                if key in (ord("s"), ord("S")):
                     status_text = answer_intent(ParsedIntent(kind="status"), assessment, detector=self.detector)
                     self.shared_state.record_exchange("Status check (S)", status_text)
                     print(f"[STATUS] {status_text}")
-                    self.speech_output.speak(
-                        status_text,
-                        state_signature=assessment.state_fingerprint() if assessment is not None else None,
-                        question="status_key",
-                        force=True,
-                    )
                 elif key in (ord("c"), ord("C")):
                     self._clear_focus_action("Remove focus (C)")
                 elif key == 27 and self.shared_state.get_focus().is_active:
@@ -526,6 +520,9 @@ class ObjectDetectionApp:
 
     def shutdown(self) -> None:
         """Release all hardware, thread, and GUI resources cleanly."""
+        if self.vision_bridge is not None:
+            self.vision_bridge.stop()
+
         self._infer_stop_event.set()
         self._new_frame_event.set()
         if self._infer_thread is not None and self._infer_thread.is_alive():

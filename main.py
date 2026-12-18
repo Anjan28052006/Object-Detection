@@ -110,7 +110,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-voice",
         action="store_true",
-        help="Start with voice recognition muted (press V anytime to enable).",
+        help="Legacy flag retained for compatibility (voice input & answers are handled by Sankalpa).",
     )
     parser.add_argument(
         "--no-color",
@@ -138,6 +138,17 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Enable optional Gemini NLU fallback when GEMINI_API_KEY is set for unusual phrasing.",
     )
+    parser.add_argument(
+        "--bridge-port",
+        type=int,
+        default=defaults.vision_bridge_port,
+        help=f"Loopback TCP port for Sankalpa webcam bridge (default: {defaults.vision_bridge_port}).",
+    )
+    parser.add_argument(
+        "--no-bridge",
+        action="store_true",
+        help="Disable the loopback webcam IPC bridge.",
+    )
     return parser
 
 
@@ -159,6 +170,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.hold_threshold <= 0 or args.hold_norm <= 0:
         print("[ERROR] --hold-threshold and --hold-norm must be positive numbers.", file=sys.stderr)
         return 2
+    if not 1 <= args.bridge_port <= 65535:
+        print("[ERROR] --bridge-port must be between 1 and 65535.", file=sys.stderr)
+        return 2
 
     cfg = AppConfig(
         camera_index=args.camera,
@@ -177,11 +191,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         holding_norm_threshold=args.hold_norm,
         voice_mic_device_index=args.mic_index,
         voice_language=args.voice_lang,
-        voice_enabled_on_start=not args.no_voice,
+        voice_enabled_on_start=False,
         enable_color_detection=not args.no_color,
         fullscreen=args.fullscreen,
         target_classes=tuple(args.classes) if args.classes else DEFAULT_TARGET_CLASSES,
         enable_gemini_fallback=args.gemini_fallback,
+        enable_vision_bridge=not args.no_bridge,
+        vision_bridge_port=args.bridge_port,
     )
 
     app = ObjectDetectionApp(cfg)
