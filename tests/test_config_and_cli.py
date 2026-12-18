@@ -69,6 +69,7 @@ def test_all_modules_import_and_app_config_valid() -> None:
         "src.hand_detector",
         "src.holding_logic",
         "src.speech_output",
+        "src.vision_bridge",
         "src.voice_assistant",
     )
     for mod in modules:
