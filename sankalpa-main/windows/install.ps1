@@ -7,16 +7,24 @@ $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
 function Step($text) { Write-Host "`n== $text" -ForegroundColor Cyan }
-function Run($exe) {
-    & $exe @args
-    if ($LASTEXITCODE -ne 0) { throw "failed: $exe $args" }
+function Run {
+    $exe = $args[0]
+    $rest = if ($args.Count -gt 1) { $args[1..($args.Count - 1)] } else { @() }
+    & $exe @rest
+    if ($LASTEXITCODE -ne 0) { throw "failed: $args" }
 }
 function Find-Python {
-    foreach ($ver in @("-3.12", "-3.13", "-3.11")) {
-        if (Get-Command "py" -ErrorAction SilentlyContinue) {
-            & py $ver --version *> $null
-            if ($LASTEXITCODE -eq 0) { return @("py", $ver) }
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = "SilentlyContinue"
+    try {
+        foreach ($ver in @("-3.12", "-3.13", "-3.11")) {
+            if (Get-Command "py" -ErrorAction SilentlyContinue) {
+                & py $ver --version *> $null
+                if ($LASTEXITCODE -eq 0) { return @("py", $ver) }
+            }
         }
+    } finally {
+        $ErrorActionPreference = $prevPref
     }
     if (Get-Command "python" -ErrorAction SilentlyContinue) { return @("python") }
     throw "Python 3.11-3.13 is not installed or not on PATH"
@@ -44,8 +52,14 @@ if (-not (Test-Path ".venv-track")) {
 Run .venv-track\Scripts\python.exe -m pip install --upgrade pip
 $hasNvidia = $false
 if (Get-Command "nvidia-smi" -ErrorAction SilentlyContinue) {
-    & nvidia-smi --query-gpu=name --format=csv,noheader *> $null
-    if ($LASTEXITCODE -eq 0) { $hasNvidia = $true }
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = "SilentlyContinue"
+    try {
+        & nvidia-smi --query-gpu=name --format=csv,noheader *> $null
+        if ($LASTEXITCODE -eq 0) { $hasNvidia = $true }
+    } finally {
+        $ErrorActionPreference = $prevPref
+    }
 }
 if ($hasNvidia) {
     Write-Host "NVIDIA GPU detected: installing CUDA PyTorch (falls back to CPU if unavailable)"
