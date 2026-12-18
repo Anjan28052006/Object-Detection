@@ -1026,6 +1026,7 @@ class VoiceAssistant:
 
         self._enabled = enabled
         self._enabled_lock = threading.Lock()
+        self._query_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._recalibrate_event = threading.Event()
         self._audio_queue: queue.Queue[Optional[Tuple[object, float]]] = queue.Queue(maxsize=2)
@@ -1039,6 +1040,11 @@ class VoiceAssistant:
     def is_enabled(self) -> bool:
         with self._enabled_lock:
             return self._enabled
+
+    @property
+    def is_running(self) -> bool:
+        """True if the background microphone capture thread has been started."""
+        return self._thread is not None and self._thread.is_alive()
 
     def set_enabled(self, enabled: bool) -> None:
         with self._enabled_lock:
@@ -1264,44 +1270,67 @@ class VoiceAssistant:
         if transcript:
             self._handle_transcript(transcript)
 
+    def process_query(
+        self,
+        transcript: str,
+        *,
+        speak: bool = True,
+        force_speak: bool = False,
+        log_prefix: str = "VOICE",
+    ) -> Tuple[ParsedIntent, str]:
+        """Parse a text query/command against live detections and optionally speak the answer."""
+        with self._query_lock:
+            classes = self.detector.classes if self.detector is not None else ["pen"]
+            intent = parse_intent(
+                transcript,
+                known_classes=classes,
+                gemini_fallback=self.enable_gemini_fallback,
+                gemini_model=self.gemini_model,
+            )
+            if intent.kind == "clear_focus":
+                self.shared_state.clear_focus()
+            elif intent.kind == "set_focus":
+                new_focus = FocusTarget(color=intent.target_color, label=intent.target_object)
+                if new_focus.is_active:
+                    self.shared_state.set_focus(new_focus)
+            elif intent.kind == "calibrate":
+                self.request_recalibrate()
+
+            assessment, _ = self.shared_state.get_assessment()
+            prev_answer = self.shared_state.snapshot_ui().get("last_answer", "")
+            answer = answer_intent(intent, assessment, detector=self.detector, last_answer=prev_answer)
+
+            print(f"[{log_prefix} Q] {transcript}")
+            print(f"[{log_prefix} A] {answer}")
+
+            self.shared_state.record_exchange(transcript, answer)
+            if speak:
+                signature = assessment.state_fingerprint() if assessment is not None else None
+                always_speak = force_speak or intent.kind in {
+                    "exit",
+                    "help",
+                    "repeat",
+                    "calibrate",
+                    "set_focus",
+                    "clear_focus",
+                    "list_colors",
+                }
+                spoken = self.speech_output.speak(
+                    answer,
+                    state_signature=signature,
+                    question=intent.raw_text.lower(),
+                    force=always_speak,
+                )
+                if not spoken:
+                    print(f"[{log_prefix}] (Repeat answer suppressed because scene has not changed)")
+
+            if intent.kind == "exit":
+                self.shared_state.request_exit()
+
+            return intent, answer
+
     def _handle_transcript(self, transcript: str) -> None:
-        classes = self.detector.classes if self.detector is not None else ["pen"]
-        intent = parse_intent(
-            transcript,
-            known_classes=classes,
-            gemini_fallback=self.enable_gemini_fallback,
-            gemini_model=self.gemini_model,
-        )
-        if intent.kind == "clear_focus":
-            self.shared_state.clear_focus()
-        elif intent.kind == "set_focus":
-            new_focus = FocusTarget(color=intent.target_color, label=intent.target_object)
-            if new_focus.is_active:
-                self.shared_state.set_focus(new_focus)
-        elif intent.kind == "calibrate":
-            self.request_recalibrate()
-
-        assessment, _ = self.shared_state.get_assessment()
-        prev_answer = self.shared_state.snapshot_ui().get("last_answer", "")
-        answer = answer_intent(intent, assessment, detector=self.detector, last_answer=prev_answer)
-
-        print(f"[VOICE Q] {transcript}")
-        print(f"[VOICE A] {answer}")
-
-        self.shared_state.record_exchange(transcript, answer)
-        signature = assessment.state_fingerprint() if assessment is not None else None
-        force_speak = intent.kind in {"exit", "help", "repeat", "calibrate", "set_focus", "clear_focus", "list_colors"}
-        spoken = self.speech_output.speak(
-            answer,
-            state_signature=signature,
-            question=intent.raw_text.lower(),
-            force=force_speak,
-        )
-        if not spoken:
-            print("[VOICE] (Repeat answer suppressed because scene has not changed)")
-
-        if intent.kind == "exit":
-            self.shared_state.request_exit()
+        self.process_query(transcript, speak=True, force_speak=False, log_prefix="VOICE")
 
     def stop(self) -> None:
         """Stop the background voice capture and STT threads cleanly."""
