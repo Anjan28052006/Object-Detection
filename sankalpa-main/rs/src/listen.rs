@@ -88,30 +88,32 @@ impl Listener {
         }
     }
 
-    /// "Track the pen" / "stop tracking": the tracker answers in well under
-    /// a second, and no model in the cloud is asked. True when it was one.
+    /// "Track the pen" / "stop tracking": runs on a background thread so listening never stalls.
     fn dispatch_tracking(&self, cfg: &Config, said: &str) -> bool {
         let Some(request) = track::parse(said) else { return false };
-        let started = Instant::now();
-        let (message, names) = match &request {
-            track::Request::Stop => (json!({"cmd": "stop"}), Vec::new()),
-            track::Request::Track(names) => (json!({"cmd": "track", "names": names}), names.clone()),
-        };
-        let reply = track::send(&message, request != track::Request::Stop);
-        log(&format!("tracker {request:?} -> {reply} ({:.2}s)", started.elapsed().as_secs_f64()));
-        let title = cfg.title();
-        if reply["ok"].as_bool() != Some(true) {
-            let error = reply["error"].as_str().unwrap_or("see state/tracker.log");
-            sound::notify(cfg, &format!("{title} · Tracking failed"), error, true);
-            sound::speak(cfg, "Tracking failed.");
-        } else if request == track::Request::Stop {
-            sound::notify(cfg, &format!("{title} · Tracking stopped"), "", false);
-            sound::speak(cfg, "Tracking stopped.");
-        } else {
-            sound::notify(cfg, &format!("{title} · Tracking {}", names.join(", ")), "Say \"stop tracking\" to end", false);
-            sound::speak(cfg, &format!("Tracking {}", names.join(", ")));
-        }
-        sound::chime(cfg, false);
+        let cfg = cfg.clone();
+        sound::chime(&cfg, false);
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let (message, names) = match &request {
+                track::Request::Stop => (json!({"cmd": "stop"}), Vec::new()),
+                track::Request::Track(names) => (json!({"cmd": "track", "names": names}), names.clone()),
+            };
+            let reply = track::send(&message, request != track::Request::Stop);
+            log(&format!("tracker {request:?} -> {reply} ({:.2}s)", started.elapsed().as_secs_f64()));
+            let title = cfg.title();
+            if reply["ok"].as_bool() != Some(true) {
+                let error = reply["error"].as_str().unwrap_or("see state/tracker.log");
+                sound::notify(&cfg, &format!("{title} · Tracking failed"), error, true);
+                sound::speak(&cfg, "Tracking failed.");
+            } else if request == track::Request::Stop {
+                sound::notify(&cfg, &format!("{title} · Tracking stopped"), "", false);
+                sound::speak(&cfg, "Tracking stopped.");
+            } else {
+                sound::notify(&cfg, &format!("{title} · Tracking {}", names.join(", ")), "Say \"stop tracking\" to end", false);
+                sound::speak(&cfg, &format!("Tracking {}", names.join(", ")));
+            }
+        });
         true
     }
 
@@ -229,6 +231,7 @@ impl Listener {
             (before(t.cooldown_until), before(t.armed_until))
         };
         if in_cooldown && !was_armed {
+            log("ignored utterance during cooldown");
             return;
         }
         let armed = was_armed || still_armed;
@@ -277,6 +280,8 @@ impl Listener {
             self.disarm(&cfg, true);
             log(&format!("heard armed command ({ms}ms): {said:?}"));
             self.dispatch(&cfg, &said, "voice-armed", &said);
+        } else {
+            log(&format!("heard (no wake word, {ms}ms): {said:?}"));
         }
     }
 }

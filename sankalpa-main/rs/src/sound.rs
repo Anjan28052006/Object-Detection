@@ -1,9 +1,9 @@
 //! Sankalpa's chime (a gentle tone and its fifth) and notifications.
 
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -79,6 +79,7 @@ pub fn notify(cfg: &Config, title: &str, body: &str, critical: bool) {
         let mut cmd = Command::new(crate::paths::this_program());
         cmd.args(["toast", "--title", title, "--duration", "3.5"]).arg(if body.is_empty() { " " } else { body });
         null(&mut cmd);
+        crate::proc::no_window(&mut cmd);
         let _ = cmd.spawn();
         return;
     }
@@ -112,9 +113,17 @@ pub fn is_speaking() -> bool {
 
 #[cfg(windows)]
 struct WinSpeaker {
-    _child: Child,
+    child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    acks: Receiver<bool>,
+}
+
+#[cfg(windows)]
+impl Drop for WinSpeaker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 #[cfg(windows)]
@@ -148,15 +157,23 @@ impl WinSpeaker {
         let mut child = cmd.spawn().ok()?;
         let stdin = child.stdin.take()?;
         let stdout = BufReader::new(child.stdout.take()?);
-        Some(WinSpeaker { _child: child, stdin, stdout })
+        let (ack_tx, acks) = sync_channel::<bool>(4);
+        std::thread::spawn(move || {
+            for line in stdout.lines().map_while(Result::ok) {
+                if ack_tx.send(line.trim() == "DONE").is_err() {
+                    break;
+                }
+            }
+        });
+        Some(WinSpeaker { child, stdin, acks })
     }
 
     fn say(&mut self, text: &str) -> bool {
+        while self.acks.try_recv().is_ok() {}
         if writeln!(self.stdin, "{text}").is_err() || self.stdin.flush().is_err() {
             return false;
         }
-        let mut ack = String::new();
-        self.stdout.read_line(&mut ack).is_ok() && ack.trim() == "DONE"
+        matches!(self.acks.recv_timeout(Duration::from_secs(20)), Ok(true))
     }
 }
 
