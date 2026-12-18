@@ -1,0 +1,19 @@
+# FreeFall user config (~/.config/freefall/config.toml)
+#
+# Direct Google Gemini API (set GEMINI_API_KEY once via `setx GEMINI_API_KEY "..."`).
+# Freefall's Gemini provider automatically scales Gemini's 0-1000 coordinates
+# into exact screen pixels (coordinate_space = "norm1000").
+provider = "gemini:gemini-3.1-flash-lite"
+max_tokens = 8192
+# Sankalpa's client may use drive mode (the real pointer and keyboard). It
+# still has to ask for it on every run (--allow-drive).
+drive_allowed = true
+
+[keys]
+gemini = "GEMINI_API_KEY"
+# Optional alternative (OpenRouter):
+# openai-compatible = "OPENROUTER_API_KEY"
+
+# Optional alternative (OpenRouter):
+# [base_urls]
+# openai-compatible = "https://openrouter.ai/api/v1"

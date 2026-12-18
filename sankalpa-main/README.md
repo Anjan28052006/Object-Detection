@@ -1,0 +1,159 @@
+# Sankalpa (सङ्कल्प) — Freefall Voice & Omarchy Integration
+
+All Sankalpa / Freefall scripts, configs, desktop entries, systemd service, and debug logs live in this single folder (`~/Projects/sankalpa`), with symlinks wired into the standard XDG / Omarchy / Hyprland / systemd locations so edits here take effect immediately.
+
+> **Windows:** see [`windows/README.md`](windows/README.md) (ported, not yet run on a Windows machine).
+
+## Directory Layout
+
+| Path | Symlinked From | Purpose |
+| :--- | :--- | :--- |
+| `rs/` | — | Sankalpa itself, in Rust: one program, `sankalpa` (see Commands). Wake-word listener (whisper.cpp), request launcher, toast, Allow / Deny dialog, drawing overlay, tracker client, menu helpers |
+| `bin/sankalpa` | `~/.local/bin/sankalpa` | Link to `rs/target/release/sankalpa` |
+| `bin/freefall-share-picker` | `~/.local/bin/freefall-share-picker` | The same program under the name Hyprland's portal calls: grants Freefall the focused monitor with no popup, passes every other app to `hyprland-preview-share-picker` |
+| `config/config.toml` | `~/.config/freefall/config.toml` | Freefall provider config (`anthropic/claude-haiku-5.5` via OpenRouter `openai-compatible`), drive mode allowed |
+| `config/listener.toml` | `~/.config/freefall/listener.toml` | Wake keyword (`sankalpa`), aliases, mode, VAD tuning, and toast settings |
+| `config/omarchy-menu.jsonc` | `~/.config/omarchy/extensions/omarchy-menu.jsonc` | Omarchy Menu (`Super + Alt + Space`) **Freefall** submenu |
+| `config/xdph.conf` | `~/.config/hypr/xdph.conf` | Configures `xdg-desktop-portal-hyprland` `custom_picker_binary` |
+| `desktop/freefall.desktop` | `~/.local/share/applications/freefall.desktop` | App Launcher (`Super + Space`) entry |
+| `desktop/freefall.svg` | `~/.local/share/icons/hicolor/scalable/apps/freefall.svg` | App icon |
+| `systemd/freefall-listener.service` | `~/.config/systemd/user/freefall-listener.service` | User systemd service (enabled on `graphical-session.target`) |
+| `src/tracker.py` | — | The tracker daemon, the one Python part of Sankalpa: a local open-vocabulary detector (ultralytics) and a visual tracker (OpenCV); see Live tracking |
+| `freefall/` | — | Git submodule: the Sankalpa fork of Freefall (client and brain) |
+| `tests/` | — | `test_tracker.py` (the daemon's unit tests), `01-pointer-move.sh` (manual pointer test); the Rust tests are `cargo test` in `rs/` |
+| `state/` | `~/.local/state/freefall` | Rolling last-5 request logs (`recent-requests.log` and `recent-requests.json`) |
+| `.venv-track/`, `models/` | — | The tracker's virtualenv (`torch`, `ultralytics`), its downloaded models and the speech model (`ggml-base.bin`); not in git |
+
+> Note: One global shortcut line (`Super + Shift + Escape` → `freefall:freefall-stop`) remains in `~/.config/hypr/bindings.lua` alongside your other personal Hyprland overrides.
+
+## Commands
+
+Everything but the tracker daemon and Freefall's own brain is Rust. Build it once (needs `cmake`, `clang`, GTK 4 and
+`gtk4-layer-shell`); the first start downloads the speech model (150 MB) into `models/`:
+
+```bash
+cargo build --release --manifest-path rs/Cargo.toml
+```
+
+| Command | What it does |
+| :--- | :--- |
+| `sankalpa listen` | The wake-word listener (the systemd service). `listen --file X.wav` prints what it would hear in a 16 kHz mono recording and where that would go |
+| `sankalpa run --mode dry-run\|guide\|drive --text "…"` | One request, start to end: brain, client, toast, and the entry in `state/recent-requests.log` |
+| `sankalpa session`, `task TEXT`, `ask` | A typed prompt in the terminal; one typed request; the Omarchy menu's input box |
+| `sankalpa track NAME… \| --stop \| --status \| --warm \| --quit` | The tracker (starts the daemon when needed) |
+| `sankalpa route "…"` | Where a spoken request would go (tracker, `drive`, `guide`, …) |
+| `sankalpa history [--json]` | The last five requests |
+| `sankalpa toast "…"`, `confirm QUESTION SECONDS`, `overlay [--demo]` | The answer toast, the Allow / Deny dialog, the drawing overlay (JSON drawings on standard input) |
+| `sankalpa toggle-listener`, `edit-config` | Switch the service on or off; open `config/listener.toml` |
+
+API keys are taken from the environment, else from `~/.zshrc`, `~/.bashrc` and `~/.config/freefall/env`.
+
+## Drive mode, drawing and the Freefall fork
+
+`freefall/` is a git submodule: the Sankalpa fork of Freefall (branch `sankalpa-drive`). Sankalpa runs the fork's
+Linux client and the fork's brain; the Freefall AppImage is only the fallback.
+
+| Spoken request | Mode | What happens |
+| :--- | :--- | :--- |
+| "open Firefox", "click Save", "type hello" | `drive` | The real pointer and keyboard, through Hyprland's virtual pointer and keyboard. Touch the mouse or keyboard, or press Esc twice, and it stops. |
+| "draw a box around…", "show me where…" | `guide` | Boxes, circles, arrows and labels on a click-through overlay (`sankalpa overlay`). Nothing is touched. |
+| A question | `guide` | The answer in a toast. |
+| "track the pen", "stop tracking" | local tracker | Boxes that follow what you name. No cloud model is asked (see Live tracking). |
+
+`sankalpa route "open Firefox"` prints where a request would go.
+
+- `action_mode` in `config/listener.toml` is `drive`; set it to `dry-run` to plan without touching anything.
+- Freefall's safety check asks before a send, a delete, a payment or anything it scores as risky: `sankalpa confirm`
+  shows Allow / Deny (Enter / Esc). The "which field has the focus?" question is answered yes automatically.
+- Reading your own mouse and keyboard needs the `input` group.
+- Keys and typed text go to the focused window. The model is told which window has the keyboard and to click inside
+  the one it means first; web pages are opened with `open "https://…"`, not by typing the address.
+
+### The model
+
+`provider` in `config/config.toml` picks the model that decides each step, through OpenRouter (`OPENROUTER_API_KEY`).
+It is `anthropic/claude-haiku-5.5`: about 2 s a step, where `google/gemini-4-hydrogen` took about 9.5 s. A model has to
+answer in screenshot pixels: `google/gemini-3.5-flash-lite` is faster still but answers in 0–1000 coordinates, so its
+clicks and boxes land in the wrong place. A change takes effect at the next request.
+
+Build after cloning (`git clone --recurse-submodules`):
+
+```bash
+cargo build --release --features pipewire -p freefall-linux --manifest-path freefall/clients/Cargo.toml
+uv venv --python 3.12 freefall/.venv && uv pip install --python freefall/.venv/bin/python -e freefall
+```
+
+### Live tracking
+
+"Sankalpa, track the pen" (or "follow my hand and the mug") puts boxes on what you name and keeps them on it as it
+moves; "Sankalpa, stop tracking" ends it. This does not go to Freefall's model: `src/tracker.py` keeps an
+open-vocabulary detector (YOLOE) loaded in a daemon, grabs the screen with `grim` and draws through
+`sankalpa overlay`. A request starts in about half a second; boxes update four to six
+times a second on a laptop CPU. While nothing is found it searches each window in turn, then the whole screen; once
+found it watches only the area around the thing. It holds about 1.2 GB of memory and stops by itself after
+`tracker_timeout_s` (5 minutes).
+
+The request can be said many ways: "track the pen", "if there's a blue pen in the video, track it", "draw a box around
+the cup and keep tracking it". Only the thing's name is kept.
+
+The detector does not know every thing (a thin pen on a desk, a logo). When it finds nothing for `tracker_ask_after_s`
+(1.5 s), the model in `config/config.toml` is asked where the thing is in one screenshot (2–4 s), and a small visual
+tracker (OpenCV's ViT tracker, about 30 updates a second) follows that spot. The model is asked again every
+`tracker_recheck_s` (6 s) to tighten the box, to find the thing again, or to say it is gone. With
+`tracker_ask_model = false` no screenshot leaves the computer, and only things the detector knows are found. By hand: `sankalpa track pen`, `track --stop`, `--status`, `--quit`;
+`state/tracker.log` records every two seconds what it found and how sure it was; settings are the `tracker_*` keys in `config/listener.toml`.
+
+```bash
+uv venv --python 3.12 .venv-track
+uv pip install --python .venv-track/bin/python torch torchvision --index-url https://download.pytorch.org/whl/cpu
+uv pip install --python .venv-track/bin/python ultralytics
+bin/sankalpa track --warm    # the first run downloads the models (about 600 MB) into models/
+python3 tests/test_tracker.py
+(cd rs && cargo test)
+```
+
+Manual input tests, without a model: `tests/01-pointer-move.sh` (logs in `state/tests/`), and
+`freefall/clients/target/release/freefall-linux input-test --help`.
+
+## Useful Debugging Commands
+
+```bash
+# View the last 5 Sankalpa requests (readable or JSON)
+cat ~/Projects/sankalpa/state/recent-requests.log
+cat ~/Projects/sankalpa/state/recent-requests.json
+
+# What the tracker is doing, and what it found
+sankalpa track --status; tail -f state/tracker.log
+
+# Type or click without a model (drive-mode input test; goes to the focused window)
+freefall/clients/target/release/freefall-linux input-test type "hello"
+
+# Watch live wake-word detections and voice transcripts
+journalctl --user -u freefall-listener.service -f
+
+# Reload config after editing config/listener.toml
+systemctl --user reload freefall-listener.service
+
+# Restart the listener after rebuilding rs/
+systemctl --user restart freefall-listener.service
+
+# What the listener hears in a recording (16 kHz mono WAV), without the mic
+sankalpa listen --file recording.wav
+
+# Test the translucent overlay toast directly
+sankalpa toast --duration 3 "YES"
+
+# Refresh Omarchy Menu after editing config/omarchy-menu.jsonc
+omarchy menu refresh
+
+# Restart Hyprland portal after editing config/xdph.conf
+systemctl --user restart xdg-desktop-portal-hyprland.service
+```
+
+## Contributors
+
+- Jayanth Bagare ([@jayanthbagare](https://github.com/jayanthbagare)): design, direction and testing.
+- Claude (Anthropic's AI model, working through Claude Code): the Rust program in `rs/`, the tracker daemon, the
+  drive-mode, drawing and Windows changes in the Freefall fork, and this documentation.
+
+Sankalpa is built on [Freefall](https://github.com/walidboulanouar/freefall) by Walid Boulanouar.
